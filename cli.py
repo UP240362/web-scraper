@@ -44,6 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--timeout", type=float, default=20.0, help="Timeout HTTP en segundos (20)")
         sp.add_argument("--cache-ttl", type=int, default=3600, help="Segundos de vida de la caché; 0 la desactiva (3600)")
         sp.add_argument("--no-cache", action="store_true", help="Ignora la caché y descarga de nuevo")
+        sp.add_argument("--allow-private", action="store_true",
+                        help="Permitir localhost y redes internas (bloqueadas por defecto contra SSRF)")
 
     s = sub.add_parser("scrape", help="Una URL (HTML o PDF) a Markdown limpio")
     common(s)
@@ -93,7 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def run(args) -> dict:
     ttl = 0 if args.no_cache else args.cache_ttl
-    async with Scraper(timeout=args.timeout, cache_ttl=ttl) as s:
+    async with Scraper(timeout=args.timeout, cache_ttl=ttl,
+                       allow_private=True if args.allow_private else None) as s:
         if args.command == "scrape":
             render = True if args.js else (False if args.no_js else None)
             res = await s.scrape(

@@ -28,11 +28,15 @@ python -m pip install -r requirements-pdf.txt
 
 ## Desarrollo
 
+El entorno virtual vive **fuera** de la carpeta del proyecto, porque esta está en OneDrive y
+sincronizar los miles de archivos de un `.venv` hace todo lento y puede bloquearlos mientras se
+usan:
+
 ```powershell
-python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements-dev.txt
-.venv\Scripts\python -m pytest -q
-.venv\Scripts\python -m pyflakes scraper.py cli.py
+python -m venv $HOME\.venvs\web-scraper
+& $HOME\.venvs\web-scraper\Scripts\python -m pip install -r requirements-dev.txt -r requirements-pdf.txt
+& $HOME\.venvs\web-scraper\Scripts\python -m pytest -q
+& $HOME\.venvs\web-scraper\Scripts\python -m pyflakes scraper.py cli.py tests
 ```
 
 Los tests no usan la red: simulan HTTP con `respx` y el navegador con un sustituto.
@@ -50,6 +54,7 @@ Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.tx
 | `SCRAPER_BROWSER_CHANNEL` / `SCRAPER_BROWSER_PATH` | Usar Chrome/Edge instalado u otro ejecutable |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Proxy, con credenciales si hace falta (también para el navegador) |
 | `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` | Certificados de un proxy corporativo |
+| `SCRAPER_ALLOW_PRIVATE=1` | Permitir localhost y redes internas (bloqueadas por defecto contra SSRF) |
 
 ## Licencias de las dependencias
 

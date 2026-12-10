@@ -21,6 +21,7 @@ import email.utils
 import hashlib
 import html as html_lib
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -636,6 +637,7 @@ class FetchResult:
     method: str = "http"
     screenshot: str | None = None
     warning: str | None = None
+    blocked_private: bool = False   # se negó por apuntar a una dirección interna (SSRF)
 
 
 def _ssl_context() -> ssl.SSLContext | bool:
@@ -687,6 +689,26 @@ class _TooLarge(Exception):
     pass
 
 
+class PrivateAddressError(httpx.RequestError):
+    """La URL (o una redirección) apunta a una dirección interna y no se permiten."""
+
+
+def is_non_public_ip(value: str) -> bool:
+    """True para loopback, redes privadas, link-local (169.254.x: metadatos de nubes), CGNAT,
+    multicast, reservadas, etc. Considera también las IPv4 mapeadas en IPv6 (::ffff:127.0.0.1)."""
+    try:
+        ip = ipaddress.ip_address(value.split("%", 1)[0].strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+
+
+def _allow_private_default() -> bool:
+    return os.environ.get("SCRAPER_ALLOW_PRIVATE", "").strip().lower() in ("1", "true", "yes", "si", "sí")
+
+
 @dataclass
 class RobotsRules:
     """Reglas de robots.txt de un host según RFC 9309.
@@ -717,9 +739,13 @@ class Scraper:
     """Mantiene un cliente HTTP y un navegador compartidos. Úsalo con `async with`."""
 
     def __init__(self, timeout: float = 20.0, cache_ttl: int = 3600, headers: dict | None = None,
-                 max_bytes: int = MAX_BYTES):
+                 max_bytes: int = MAX_BYTES, allow_private: bool | None = None):
         self.timeout = timeout
         self.max_bytes = max_bytes
+        # Por defecto no se visitan direcciones internas (localhost, red local, 169.254.169.254...):
+        # una página maliciosa podría pedirle al agente que las lea (SSRF).
+        self.allow_private = _allow_private_default() if allow_private is None else allow_private
+        self._host_checks: dict[str, str | None] = {}       # host -> motivo del bloqueo o None
         self.cache = DiskCache(cache_ttl)
         self.headers = {**DEFAULT_HEADERS, **(headers or {})}
         self._client: httpx.AsyncClient | None = None
@@ -733,8 +759,41 @@ class Scraper:
         self._client = httpx.AsyncClient(
             follow_redirects=True, timeout=self.timeout, headers=self.headers,
             verify=_ssl_context(), http2=False,
+            event_hooks={"request": [self._guard_request]},   # se ejecuta también en cada redirección
         )
         return self
+
+    # ---------- Protección contra SSRF ----------
+    async def _resolve(self, host: str) -> list[str]:
+        """IPs a las que resuelve un host (lista vacía si no resuelve: la petición fallará sola)."""
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+        except (OSError, UnicodeError):
+            return []
+        return [info[4][0] for info in infos]
+
+    async def blocked_reason(self, url: str) -> str | None:
+        """Motivo para no visitar `url` (apunta a una dirección interna) o None si se puede."""
+        if self.allow_private:
+            return None
+        host = (urlparse(url).hostname or "").rstrip(".").lower()
+        if not host:
+            return None
+        if host not in self._host_checks:
+            if is_non_public_ip(host):
+                reason = f"{host} es una dirección interna"
+            else:
+                bad = [ip for ip in await self._resolve(host) if is_non_public_ip(ip)]
+                reason = f"{host} resuelve a la dirección interna {bad[0]}" if bad else None
+            self._host_checks[host] = reason
+        return self._host_checks[host]
+
+    async def _guard_request(self, request: httpx.Request) -> None:
+        reason = await self.blocked_reason(str(request.url))
+        if reason:
+            raise PrivateAddressError(
+                f"Bloqueado: {reason}. Por seguridad no se visitan localhost ni redes internas; "
+                "usa --allow-private (o SCRAPER_ALLOW_PRIVATE=1) si es intencional.", request=request)
 
     async def __aexit__(self, *exc):
         await self.close()
@@ -791,6 +850,11 @@ class Scraper:
             except _TooLarge:
                 r.error = f"Respuesta demasiado grande (más de {self.max_bytes // (1024 * 1024)} MB)"
                 r.no_browser = True
+                return r
+            except PrivateAddressError as e:
+                r.error = str(e)
+                r.no_browser = True
+                r.blocked_private = True
                 return r
             except httpx.TimeoutException:
                 r.error = "timeout"
@@ -898,6 +962,12 @@ class Scraper:
 
     async def _fetch_browser(self, url, wait_for, wait_ms, screenshot_path, timeout_ms) -> FetchResult:
         r = FetchResult(url=url, method="browser")
+        reason = await self.blocked_reason(url)
+        if reason:
+            r.error = (f"Bloqueado: {reason}. Por seguridad no se visitan localhost ni redes internas; "
+                       "usa --allow-private (o SCRAPER_ALLOW_PRIVATE=1) si es intencional.")
+            r.blocked_private = True
+            return r
         context = page = None
         try:
             browser = await self._get_browser()
@@ -905,14 +975,18 @@ class Scraper:
                 user_agent=USER_AGENT, locale="es-MX", viewport={"width": 1366, "height": 900},
                 extra_http_headers={"Accept-Language": self.headers["Accept-Language"]},
             )
-            if not screenshot_path:
-                # Bloquea recursos pesados que no aportan texto (salvo si se pidió captura)
-                async def _block(route):
-                    if route.request.resource_type in ("image", "media", "font"):
+            if not screenshot_path or not self.allow_private:
+                async def _filter(route):
+                    req = route.request
+                    # Recursos pesados que no aportan texto (salvo si se pidió captura)
+                    if not screenshot_path and req.resource_type in ("image", "media", "font"):
                         await route.abort()
+                    # Redirecciones y peticiones del JavaScript de la página hacia la red interna
+                    elif await self.blocked_reason(req.url):
+                        await route.abort("blockedbyclient")
                     else:
                         await route.continue_()
-                await context.route("**/*", _block)
+                await context.route("**/*", _filter)
             page = await context.new_page()
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:  # networkidle con tope: muchas SPAs nunca quedan 100 % inactivas
@@ -1038,6 +1112,8 @@ class Scraper:
 
         if res.error:
             out["error"] = res.error
+            if res.blocked_private:
+                out["blocked_private"] = True
         elif res.kind == "pdf" and res.data is not None:
             try:
                 markdown, meta = await asyncio.to_thread(pdf_to_markdown, res.data)
@@ -1281,7 +1357,7 @@ class Scraper:
                     frontier.append((u, 1))
         pages: list[dict] = []
         processed: set[str] = set()      # claves de las URLs finales ya guardadas
-        counters = {"skipped_robots": 0, "duplicates": 0}
+        counters = {"skipped_robots": 0, "duplicates": 0, "skipped_private": 0}
         timed_out = False
         out_path = Path(out_dir) if out_dir else None
         jsonl = None
@@ -1375,6 +1451,9 @@ class Scraper:
                     seen.add(k)
                     if not in_scope(link):
                         continue
+                    if await self.blocked_reason(link):     # host interno: ni su robots.txt se pide
+                        counters["skipped_private"] += 1
+                        continue
                     if await robots_ok(link):
                         frontier.append((link, res["depth"] + 1))
                     else:
@@ -1421,6 +1500,7 @@ class Scraper:
             "success": ok > 0, "url": url, "pages_crawled": len(pages),
             "pages_failed": len(pages) - ok, "pending_urls": len(frontier),
             "skipped_by_robots": skipped_robots, "duplicates_skipped": duplicates,
+            "skipped_private": counters["skipped_private"],
             "partial": partial, "elapsed_s": round(loop.time() - t0, 1),
         }
         if crawl_delays:

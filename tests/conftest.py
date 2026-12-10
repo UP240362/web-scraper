@@ -34,3 +34,16 @@ def page(body: str, title: str = "Página") -> str:
 
 
 LONG = "<p>" + ("Contenido real de la página con suficiente texto visible. " * 20) + "</p>"
+
+
+@pytest.fixture(autouse=True)
+def fake_dns(monkeypatch):
+    """DNS simulado: los tests no consultan la red. Hosts sin entrada = no resuelven
+    (se permiten y respx contesta). Añade entradas para simular hosts internos."""
+    table: dict[str, list[str]] = {}
+
+    async def resolve(self, host):
+        return table.get(host, [])
+
+    monkeypatch.setattr(scraper.Scraper, "_resolve", resolve)
+    return table

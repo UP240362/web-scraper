@@ -1,0 +1,54 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: py${{ matrix.python }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            requirements*.txt
+
+      - name: Instalar dependencias (incluye el extra de PDF para probar ambos motores)
+        run: python -m pip install -r requirements-dev.txt -r requirements-pdf.txt
+
+      - name: pyflakes
+        run: python -m pyflakes scraper.py cli.py tests
+
+      # Los tests no usan la red ni un navegador real (respx + sustituto), así que no hace
+      # falta `playwright install`.
+      - name: pytest
+        run: python -m pytest -q
+
+  lockfile:
+    name: lock instalable (py3.13 · windows)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Instalar requirements.lock.txt y comprobar el import
+        run: |
+          python -m pip install -r requirements.lock.txt
+          python -c "import scraper; print('motor PDF:', scraper.pdf_engine())"
