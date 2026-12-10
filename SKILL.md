@@ -3,13 +3,13 @@ name: web-scraper
 description: Convierte páginas web y PDFs en Markdown limpio, lista las URLs de un sitio y lo rastrea. Úsala para leer, resumir o extraer datos de una URL o de varias páginas de un sitio.
 ---
 
-# Web scraper (tipo Firecrawl)
+# Web scraper
 
 Herramienta local en Python que convierte la web en Markdown listo para un LLM. Tiene tres modos:
 `scrape` (una URL), `map` (lista las URLs de un sitio) y `crawl` (recorre el sitio). Siempre
 imprime **un único objeto JSON por stdout**. El código de salida es 0 si `success` es true y 1 si no.
 
-Los scripts (`cli.py`, `scraper.py`, `requirements.txt`) están en la misma carpeta que este archivo.
+Los scripts (`cli.py`, `scraper.py`, `requirements*.txt`) están en la misma carpeta que este archivo.
 Llámala con la ruta completa, por ejemplo `python "<carpeta-de-la-skill>/cli.py" ...`.
 
 ## Instalación (una sola vez)
@@ -20,6 +20,10 @@ Usa el mismo intérprete con el que luego llamarás a `cli.py` y rutas completas
 python -m pip install -r "<carpeta-de-la-skill>/requirements.txt"
 python -m playwright install chromium
 ```
+
+Para instalar exactamente las versiones probadas usa `requirements.lock.txt`. Los PDF se leen con
+pypdf (texto plano por página). Para conservar títulos y tablas, instala además
+`requirements-pdf.txt` (pymupdf4llm, licencia AGPL-3.0: ver README.md antes de redistribuir).
 
 Si `playwright install` no puede descargar Chromium, el script intenta usar Chrome o Edge ya
 instalados. También puedes fijarlo con `SCRAPER_BROWSER_CHANNEL=chrome` o `msedge`, o con
@@ -68,8 +72,8 @@ de tiempo. No abre el navegador si el dominio no existe, la conexión es rechaza
 SSL falla o la respuesta pasa de 25 MB (`SCRAPER_MAX_BYTES`): fallaría igual. Con `--no-js` nunca
 lo abre.
 
-Según el content-type: los PDF se convierten con pymupdf4llm (hasta 300 páginas,
-`SCRAPER_PDF_MAX_PAGES`); JSON y texto plano se devuelven tal cual en `markdown`; imágenes, vídeo
+Según el content-type: los PDF se convierten con pymupdf4llm si está instalado o, si no, con
+pypdf (hasta 300 páginas, `SCRAPER_PDF_MAX_PAGES`; `metadata.pdf_engine` dice cuál se usó); JSON y texto plano se devuelven tal cual en `markdown`; imágenes, vídeo
 y binarios devuelven error. La codificación se detecta por cabecera, `<meta charset>` o contenido,
 así que los sitios en latin-1 salen con acentos correctos. Los enlaces del Markdown son absolutos.
 
@@ -98,7 +102,7 @@ así que los sitios en latin-1 salen con acentos correctos. Los enlaces del Mark
 - `warning`: algo no salió del todo bien pero hay contenido (p. ej. el selector de `--wait-for`
   no apareció y se devuelve lo que había cargado).
 - `cached: true` indica que vino de la caché. Usa `--no-cache` si el usuario pide datos al minuto.
-  La caché vive en `~/.cache/firecrawl-skill` (o `SCRAPER_CACHE_DIR`) y se limpia sola.
+  La caché vive en `~/.cache/web-scraper` (o `SCRAPER_CACHE_DIR`) y se limpia sola.
 - Al paginar con `--offset`, no uses `--no-cache`: si la página cambia entre llamadas, los
   offsets dejan de cuadrar.
 - `metadata.date` es una estimación de trafilatura; verifícala en el texto si es importante.

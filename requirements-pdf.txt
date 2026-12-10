@@ -1,0 +1,6 @@
+# Opcional: Markdown de PDFs con títulos y tablas (pymupdf4llm).
+# OJO: pymupdf4llm y PyMuPDF son AGPL-3.0. Si redistribuyes la skill o la ofreces como
+# servicio con esto instalado, el conjunto queda sujeto a la AGPL. Sin este archivo, los PDF
+# se leen igual con pypdf (BSD), solo que como texto plano por página.
+-r requirements.txt
+pymupdf4llm>=0.0.17,<3.0

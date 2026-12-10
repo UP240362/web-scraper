@@ -1,5 +1,5 @@
 """
-Motor de scraping tipo Firecrawl.
+Motor del web-scraper: web y PDFs a Markdown para LLMs.
 
 Tubería: Adquisición híbrida (HTTP rápido -> Playwright si hace falta JS)
          -> Limpieza (trafilatura / BeautifulSoup)
@@ -97,7 +97,7 @@ SKIP_EXTENSIONS = re.compile(
     re.I,
 )
 
-CACHE_DIR = Path(os.environ.get("SCRAPER_CACHE_DIR", Path.home() / ".cache" / "firecrawl-skill"))
+CACHE_DIR = Path(os.environ.get("SCRAPER_CACHE_DIR", Path.home() / ".cache" / "web-scraper"))
 
 
 # --------------------------------------------------------------------------- #
@@ -538,9 +538,47 @@ def _metadata_from_soup(soup: BeautifulSoup, html: str, url: str, tree=None,
     return meta
 
 
+def pdf_engine() -> str:
+    """'pymupdf4llm' si está instalado (extra opcional [pdf], licencia AGPL-3.0); si no, 'pypdf'."""
+    return "pymupdf4llm" if importlib.util.find_spec("pymupdf4llm") else "pypdf"
+
+
 def pdf_to_markdown(data: bytes, max_pages: int = PDF_MAX_PAGES) -> tuple[str, dict]:
-    # Se importan aquí para no exigirlos si nunca se usan PDFs. pymupdf4llm imprime avisos
-    # por stdout al importarse y al convertir: los desviamos a stderr para no romper el JSON.
+    """PDF a Markdown. Con pymupdf4llm conserva títulos y tablas; con pypdf (dependencia por
+    defecto, licencia BSD) devuelve el texto de cada página."""
+    if pdf_engine() == "pymupdf4llm":
+        return _pdf_pymupdf4llm(data, max_pages)
+    return _pdf_pypdf(data, max_pages)
+
+
+def _pdf_pypdf(data: bytes, max_pages: int) -> tuple[str, dict]:
+    import io
+
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(data))
+    total = len(reader.pages)
+    n = min(total, max_pages) if max_pages > 0 else total
+    parts = []
+    for i in range(n):
+        try:
+            text = reader.pages[i].extract_text() or ""
+        except Exception:  # noqa: BLE001 - una página rota no debe perder el resto
+            text = ""
+        if text.strip():
+            parts.append(f"<!-- página {i + 1} -->\n\n{text.strip()}")
+    info = reader.metadata or {}
+    meta = {"title": str(info.get("/Title") or ""), "author": str(info.get("/Author") or ""), "pages": total}
+    meta = {k: v for k, v in meta.items() if v}
+    if n < total:
+        meta["pages_converted"] = n
+    meta["pdf_engine"] = "pypdf"
+    return _tidy("\n\n".join(parts)), meta
+
+
+def _pdf_pymupdf4llm(data: bytes, max_pages: int) -> tuple[str, dict]:
+    # pymupdf4llm imprime avisos por stdout al importarse y al convertir: los desviamos a
+    # stderr para no romper el JSON.
     with contextlib.redirect_stdout(sys.stderr):
         import pymupdf
         import pymupdf4llm
@@ -556,6 +594,7 @@ def pdf_to_markdown(data: bytes, max_pages: int = PDF_MAX_PAGES) -> tuple[str, d
         meta = {k: v for k, v in meta.items() if v}
         if pages is not None and len(pages) < total:
             meta["pages_converted"] = len(pages)
+        meta["pdf_engine"] = "pymupdf4llm"
         return _tidy(text), meta
     finally:
         doc.close()

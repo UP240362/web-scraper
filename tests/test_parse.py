@@ -52,3 +52,46 @@ def test_paginate():
     rest = paginate(text, p["next_offset"], 150)
     assert rest["next_offset"] is None and not rest["truncated"]
     assert paginate(text, 0, 0)["markdown"] == text
+
+
+# ---------------------------------------------------------------- PDFs (fase 4)
+import pytest  # noqa: E402
+
+import scraper  # noqa: E402
+
+
+def _tiny_pdf(text: str = "Hola PDF de prueba") -> bytes:
+    """PDF mínimo de una página, escrito a mano (sin depender de ninguna librería)."""
+    stream = f"BT /F1 24 Tf 72 720 Td ({text}) Tj ET".encode()
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Title (Documento de prueba) >>",
+    ]
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R /Info 6 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def test_pdf_with_pypdf(monkeypatch):
+    monkeypatch.setattr(scraper, "pdf_engine", lambda: "pypdf")
+    md, meta = scraper.pdf_to_markdown(_tiny_pdf())
+    assert "Hola PDF de prueba" in md
+    assert meta == {"title": "Documento de prueba", "pages": 1, "pdf_engine": "pypdf"}
+
+
+def test_pdf_with_pymupdf4llm(monkeypatch):
+    pytest.importorskip("pymupdf4llm")
+    monkeypatch.setattr(scraper, "pdf_engine", lambda: "pymupdf4llm")
+    md, meta = scraper.pdf_to_markdown(_tiny_pdf())
+    assert "Hola PDF de prueba" in md and meta["pdf_engine"] == "pymupdf4llm"

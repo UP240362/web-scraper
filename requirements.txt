@@ -1,8 +1,11 @@
-httpx>=0.27
-playwright>=1.45
-trafilatura>=1.12
-markdownify>=0.13
-beautifulsoup4>=4.12
-pymupdf4llm>=0.0.17
-lxml>=5.0
-protego>=0.3
+# Dependencias de ejecución (todas con licencias permisivas: BSD, MIT, Apache-2.0).
+# Versiones exactas probadas: requirements.lock.txt. Para PDFs con mejor formato: requirements-pdf.txt
+httpx>=0.27,<1.0
+playwright>=1.45,<2.0
+trafilatura>=1.12,<3.0
+markdownify>=0.13,<2.0
+beautifulsoup4>=4.12,<5.0
+lxml>=5.0,<7.0
+protego>=0.3,<1.0
+pypdf>=4.0,<8.0
+charset-normalizer>=3.0,<4.0

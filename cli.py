@@ -36,7 +36,7 @@ class JsonArgumentParser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = JsonArgumentParser(prog="cli.py", description="Scraper tipo Firecrawl: web a Markdown para LLMs.")
+    p = JsonArgumentParser(prog="cli.py", description="web-scraper: web y PDFs a Markdown para LLMs.")
     sub = p.add_subparsers(dest="command", required=True)
 
     def common(sp):

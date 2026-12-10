@@ -1,0 +1,6 @@
+# Para correr los tests: python -m pytest -q
+-r requirements.txt
+pytest>=8.0
+pytest-asyncio>=0.23
+respx>=0.21
+pyflakes>=3.0

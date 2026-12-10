@@ -1,7 +1,6 @@
 import gzip
 
 import httpx
-import pytest
 import respx
 
 import scraper
