@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from scraper import Scraper, paginate  # noqa: E402
+from scraper import MAX_CONCURRENCY, Scraper, accept_language, paginate  # noqa: E402
 
 COMMANDS = {"scrape", "map", "crawl"}
 
@@ -35,6 +35,24 @@ class JsonArgumentParser(argparse.ArgumentParser):
         raise ArgumentError(f"{self.prog}: {message}")
 
 
+def _lang(value: str) -> str:
+    try:
+        accept_language(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return value
+
+
+def _concurrency(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"no es un entero: {value!r}") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError("debe ser al menos 1")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = JsonArgumentParser(prog="cli.py", description="web-scraper: web y PDFs a Markdown para LLMs.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -46,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--no-cache", action="store_true", help="Ignora la caché y descarga de nuevo")
         sp.add_argument("--allow-private", action="store_true",
                         help="Permitir localhost y redes internas (bloqueadas por defecto contra SSRF)")
+        sp.add_argument("--lang", type=_lang, default=None,
+                        help="Idioma pedido al sitio: 'en', 'pt-BR' o un Accept-Language completo "
+                             "(por defecto SCRAPER_ACCEPT_LANGUAGE o español de México)")
 
     s = sub.add_parser("scrape", help="Una URL (HTML o PDF) a Markdown limpio")
     common(s)
@@ -55,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--full", action="store_true", help="Página completa, no solo el contenido principal")
     s.add_argument("--max-chars", type=int, default=15000, help="Tamaño de la ventana de Markdown (15000; 0 = todo)")
     s.add_argument("--offset", type=int, default=0, help="Posición inicial; usa next_offset de la respuesta anterior")
+    s.add_argument("--content-hash", default=None,
+                   help="content_hash de la respuesta anterior; si la página cambió se marca content_changed")
     s.add_argument("--wait-for", help="Selector CSS a esperar (activa el navegador)")
     s.add_argument("--wait-ms", type=int, default=0, help="Espera extra tras cargar, en ms (solo navegador)")
     s.add_argument("--screenshot", help="Guarda una captura de página completa en esta ruta .png")
@@ -76,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--max-pages", type=int, default=20, help="Límite de páginas (20)")
     c.add_argument("--include", action="append", default=[], help="Regex que la URL debe cumplir (repetible)")
     c.add_argument("--exclude", action="append", default=[], help="Regex que descarta URLs (repetible)")
-    c.add_argument("--concurrency", type=int, default=3, help="Peticiones simultáneas (3)")
+    c.add_argument("--concurrency", type=_concurrency, default=3, help=f"Peticiones simultáneas (3; máximo {MAX_CONCURRENCY})")
     c.add_argument("--delay", type=float, default=0.5, help="Pausa en segundos tras cada página (0.5)")
     c.add_argument("--ignore-robots", action="store_true", help="No respetar robots.txt")
     c.add_argument("--subdomains", action="store_true", help="Incluir subdominios")
@@ -96,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
 async def run(args) -> dict:
     ttl = 0 if args.no_cache else args.cache_ttl
     async with Scraper(timeout=args.timeout, cache_ttl=ttl,
-                       allow_private=True if args.allow_private else None) as s:
+                       allow_private=True if args.allow_private else None, lang=args.lang) as s:
         if args.command == "scrape":
             render = True if args.js else (False if args.no_js else None)
             res = await s.scrape(
@@ -110,7 +133,11 @@ async def run(args) -> dict:
                     Path(args.save).parent.mkdir(parents=True, exist_ok=True)
                     Path(args.save).write_text(full, encoding="utf-8")
                     res["saved_to"] = str(Path(args.save).resolve())
-                page = paginate(full, args.offset, args.max_chars)
+                page = paginate(full, args.offset, args.max_chars, expected_hash=args.content_hash)
+                if page.get("content_changed"):
+                    note = ("La página cambió desde la llamada anterior (content_hash distinto): "
+                            "los offsets previos ya no son fiables; vuelve a empezar desde offset 0.")
+                    res["warning"] = f"{res['warning']} {note}" if res.get("warning") else note
                 if args.no_links:
                     res.pop("links", None)
                     res.pop("external_links", None)

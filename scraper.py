@@ -45,11 +45,44 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 )
+DEFAULT_ACCEPT_LANGUAGE = "es-MX,es;q=0.9,en;q=0.8"
 DEFAULT_HEADERS = {
     "User-Agent": USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,*/*;q=0.7",
-    "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+    "Accept-Language": DEFAULT_ACCEPT_LANGUAGE,
 }
+MAX_CONCURRENCY = 10          # tope de descargas simultáneas en crawl, por cortesía con el sitio
+
+# Etiqueta de idioma: '*' o 2-3 letras más subetiquetas (en, en-US, es-419, zh-Hant-TW).
+# Solo espacios y tabuladores entre elementos: nunca saltos de línea dentro de un encabezado.
+_TAG = r"(\*|[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*)"
+_LANG_TAG = re.compile(rf"{_TAG}")
+_ACCEPT_LANGUAGE = re.compile(rf"{_TAG}(;[ \t]*q=[0-9.]+)?([ \t]*,[ \t]*{_TAG}(;[ \t]*q=[0-9.]+)?)*")
+_LOCALE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+
+
+def accept_language(lang: str | None = None) -> str:
+    """Valor de Accept-Language: `lang` > SCRAPER_ACCEPT_LANGUAGE > español de México.
+
+    Acepta una etiqueta simple (`en`, `en-US`, `pt-BR`), que se amplía con su idioma base
+    (`en-US,en;q=0.9`), o un encabezado completo (`fr-FR,fr;q=0.9,en;q=0.5`)."""
+    value = (lang if lang is not None else os.environ.get("SCRAPER_ACCEPT_LANGUAGE", "")).strip()
+    if not value:
+        return DEFAULT_ACCEPT_LANGUAGE
+    if _LANG_TAG.fullmatch(value):
+        base = value.split("-", 1)[0]
+        return f"{value},{base};q=0.9" if base != value else value
+    if _ACCEPT_LANGUAGE.fullmatch(value):
+        return value
+    raise ValueError(f"Idioma no válido: {value!r}. Usa una etiqueta como 'en', 'en-US' o 'pt-BR', "
+                     "o un Accept-Language completo como 'fr-FR,fr;q=0.9'.")
+
+
+def browser_locale(accept_lang: str) -> str:
+    """Locale para el navegador a partir del primer idioma del encabezado (`en-US,en;q=0.9` -> en-US)."""
+    first = accept_lang.split(",", 1)[0].split(";", 1)[0].strip()
+    # Chromium rechaza locales no válidos y el navegador dejaría de funcionar por completo
+    return first if _LOCALE.fullmatch(first) else "en-US"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -601,8 +634,16 @@ def _pdf_pymupdf4llm(data: bytes, max_pages: int) -> tuple[str, dict]:
         doc.close()
 
 
-def paginate(text: str, offset: int, max_chars: int) -> dict:
-    """Corta el texto en una ventana [offset, offset+max_chars) intentando terminar en un párrafo."""
+def content_hash(text: str) -> str:
+    """Huella corta del Markdown completo: si cambia entre llamadas, los offsets ya no cuadran."""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def paginate(text: str, offset: int, max_chars: int, expected_hash: str | None = None) -> dict:
+    """Corta el texto en una ventana [offset, offset+max_chars) intentando terminar en un párrafo.
+
+    Con `expected_hash` (el `content_hash` de una llamada anterior) avisa si el contenido cambió
+    entre llamadas: en ese caso los offsets de la llamada anterior ya no apuntan al mismo sitio."""
     total = len(text)
     offset = max(0, min(offset, total))
     end = min(total, offset + max_chars) if max_chars > 0 else total
@@ -616,6 +657,9 @@ def paginate(text: str, offset: int, max_chars: int) -> dict:
         "total_chars": total,
         "next_offset": end if end < total else None,
         "truncated": end < total,
+        "content_hash": content_hash(text),
+        **({"content_changed": True} if expected_hash and expected_hash.strip().lower() != content_hash(text)
+           else {}),
     }
 
 
@@ -739,7 +783,7 @@ class Scraper:
     """Mantiene un cliente HTTP y un navegador compartidos. Úsalo con `async with`."""
 
     def __init__(self, timeout: float = 20.0, cache_ttl: int = 3600, headers: dict | None = None,
-                 max_bytes: int = MAX_BYTES, allow_private: bool | None = None):
+                 max_bytes: int = MAX_BYTES, allow_private: bool | None = None, lang: str | None = None):
         self.timeout = timeout
         self.max_bytes = max_bytes
         # Por defecto no se visitan direcciones internas (localhost, red local, 169.254.169.254...):
@@ -747,7 +791,8 @@ class Scraper:
         self.allow_private = _allow_private_default() if allow_private is None else allow_private
         self._host_checks: dict[str, str | None] = {}       # host -> motivo del bloqueo o None
         self.cache = DiskCache(cache_ttl)
-        self.headers = {**DEFAULT_HEADERS, **(headers or {})}
+        self.headers = {**DEFAULT_HEADERS, "Accept-Language": accept_language(lang), **(headers or {})}
+        self.locale = browser_locale(self.headers["Accept-Language"])
         self._client: httpx.AsyncClient | None = None
         self._pw = None
         self._browser = None
@@ -972,7 +1017,7 @@ class Scraper:
         try:
             browser = await self._get_browser()
             context = await browser.new_context(
-                user_agent=USER_AGENT, locale="es-MX", viewport={"width": 1366, "height": 900},
+                user_agent=USER_AGENT, locale=self.locale, viewport={"width": 1366, "height": 900},
                 extra_http_headers={"Accept-Language": self.headers["Accept-Language"]},
             )
             if not screenshot_path or not self.allow_private:
@@ -1024,9 +1069,10 @@ class Scraper:
         return r
 
     # ---------- Scrape ----------
-    @staticmethod
-    def _cache_key(target, render_js, only_main_content, wait_for=None, wait_ms=0) -> str:
-        return json.dumps([target, render_js, only_main_content, wait_for, wait_ms])
+    def _cache_key(self, target, render_js, only_main_content, wait_for=None, wait_ms=0) -> str:
+        # El idioma forma parte de la clave: la versión en inglés no debe servir la española
+        return json.dumps([target, render_js, only_main_content, wait_for, wait_ms,
+                           self.headers.get("Accept-Language", "")])
 
     def is_cached(self, url: str, render_js: bool | None = None, only_main_content: bool = True) -> bool:
         target = clean_url(url)
@@ -1464,7 +1510,7 @@ class Scraper:
 
         # Pool de workers: en cuanto termina una página se lanza la siguiente (sin esperar a
         # la más lenta de un lote). Como mucho `concurrency` descargas a la vez.
-        conc = max(1, concurrency)
+        conc = max(1, min(concurrency, MAX_CONCURRENCY))
         in_flight: dict[asyncio.Task, tuple[str, int]] = {}
         try:
             while True:
@@ -1505,6 +1551,9 @@ class Scraper:
         }
         if crawl_delays:
             summary["crawl_delay"] = max(crawl_delays.values())
+        if concurrency > MAX_CONCURRENCY:
+            summary["warning"] = (f"--concurrency {concurrency} se limitó a {MAX_CONCURRENCY} "
+                                  "para no saturar el sitio.")
         if state["site"] != start:
             summary["redirected_to"] = state["site"]
         if not ok:

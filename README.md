@@ -54,6 +54,7 @@ Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.tx
 | `SCRAPER_BROWSER_CHANNEL` / `SCRAPER_BROWSER_PATH` | Usar Chrome/Edge instalado u otro ejecutable |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Proxy, con credenciales si hace falta (también para el navegador) |
 | `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` | Certificados de un proxy corporativo |
+| `SCRAPER_ACCEPT_LANGUAGE` | Idioma pedido a los sitios (por defecto `es-MX,es;q=0.9,en;q=0.8`; `--lang` tiene prioridad) |
 | `SCRAPER_ALLOW_PRIVATE=1` | Permitir localhost y redes internas (bloqueadas por defecto contra SSRF) |
 
 ## Licencias de las dependencias

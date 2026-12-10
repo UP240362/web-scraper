@@ -54,6 +54,7 @@ python cli.py https://ejemplo.com/articulo            # atajo equivalente
 |---|---|
 | `--max-chars N` | Tamaño de la ventana de Markdown (15000 por defecto; 0 = todo) |
 | `--offset N` | Leer la siguiente parte: pasa el `next_offset` de la respuesta anterior |
+| `--content-hash H` | Junto con `--offset`: el `content_hash` de la respuesta anterior, para detectar si la página cambió |
 | `--js` / `--no-js` | Forzar o prohibir el navegador. Por defecto es automático |
 | `--wait-for "selector"` | Esperar un elemento CSS (activa el navegador) |
 | `--wait-ms N` | Espera extra tras cargar, en ms (solo navegador) |
@@ -64,6 +65,7 @@ python cli.py https://ejemplo.com/articulo            # atajo equivalente
 | `--no-cache`, `--cache-ttl S` | La caché en disco dura 1 h por defecto |
 | `--timeout S` | Timeout por petición, en segundos (20). También limita al navegador |
 | `--allow-private` | Permitir localhost y redes internas (ver Seguridad) |
+| `--lang L` | Idioma que se pide al sitio: `en`, `pt-BR` o un Accept-Language completo. Por defecto español de México (`SCRAPER_ACCEPT_LANGUAGE` lo cambia). Úsalo si el usuario quiere otra versión de un sitio multilingüe |
 
 Cómo funciona: primero intenta HTTP (con hasta 2 reintentos ante 5xx, 429 —respetando
 `Retry-After` hasta 10 s— y cortes de conexión). Si la página trae poco texto visible (menos de
@@ -91,12 +93,15 @@ así que los sitios en latin-1 salen con acentos correctos. Los enlaces del Mark
   "links": ["enlaces internos normalizados"], "links_total": 42,
   "external_links": ["..."], "external_links_total": 7,
   "offset": 0, "total_chars": 48210, "next_offset": 14873, "truncated": true,
+  "content_hash": "3f1c9a0b7e24d815",
   "markdown": "# Título\n\n..."
 }
 ```
 
-- **Paginación:** si `truncated` es true, hay más texto. Repite con `--offset <next_offset>` solo si
-  lo necesitas. Cuando `next_offset` es null ya leíste todo.
+- **Paginación:** si `truncated` es true, hay más texto. Repite con
+  `--offset <next_offset> --content-hash <content_hash>` solo si lo necesitas. Cuando `next_offset`
+  es null ya leíste todo. Si la respuesta trae `"content_changed": true`, la página cambió entre
+  llamadas: los offsets anteriores ya no sirven; vuelve a leer desde `--offset 0`.
 - **Error:** `success: false` trae `error` y, si lo hubo, `status`. Un 404 no tiene arreglo.
   Con `"blocked": true` el sitio mostró un captcha o un muro anti-bots: dilo al usuario y busca
   otra fuente. No intentes saltarte la protección.
@@ -104,8 +109,7 @@ así que los sitios en latin-1 salen con acentos correctos. Los enlaces del Mark
   no apareció y se devuelve lo que había cargado).
 - `cached: true` indica que vino de la caché. Usa `--no-cache` si el usuario pide datos al minuto.
   La caché vive en `~/.cache/web-scraper` (o `SCRAPER_CACHE_DIR`) y se limpia sola.
-- Al paginar con `--offset`, no uses `--no-cache`: si la página cambia entre llamadas, los
-  offsets dejan de cuadrar.
+- Al paginar con `--offset`, no uses `--no-cache`: así todas las partes salen de la misma copia.
 - `metadata.date` es una estimación de trafilatura; verifícala en el texto si es importante.
 
 ## map
@@ -136,7 +140,7 @@ python cli.py crawl https://docs.ejemplo.com --max-depth 2 --max-pages 30 \
 | `--max-depth` | 2 | Saltos desde la URL inicial |
 | `--max-pages` | 20 | Tope de páginas |
 | `--include REGEX` / `--exclude REGEX` | — | Filtros sobre la URL normalizada: query ordenada, sin barra final ni parámetros `utm_*` (repetibles) |
-| `--concurrency` | 3 | Descargas simultáneas (en cuanto termina una, empieza otra) |
+| `--concurrency` | 3 | Descargas simultáneas (en cuanto termina una, empieza otra). Máximo 10 |
 | `--delay` | 0.5 | Pausa en segundos tras cada página descargada, por cortesía (no aplica a la caché) |
 | `--use-sitemap` | no | Sembrar la cola con el sitemap |
 | `--out-dir` | — | Guarda cada página como `.md` más un `index.json` |

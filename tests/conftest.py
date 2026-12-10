@@ -13,6 +13,9 @@ def _isolated_cache(tmp_path, monkeypatch):
     """Cada test con su propia caché vacía."""
     monkeypatch.setattr(scraper, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(scraper.DiskCache.__init__, "__defaults__", (tmp_path / "cache",))
+    # Variables del entorno del usuario que cambiarían el comportamiento esperado por los tests
+    for var in ("SCRAPER_ACCEPT_LANGUAGE", "SCRAPER_ALLOW_PRIVATE"):
+        monkeypatch.delenv(var, raising=False)
     scraper.DiskCache._pruned_dirs.clear()
 
 
