@@ -138,6 +138,8 @@ async def test_crawl_follows_host_redirect_and_dedupes(no_browser):
         r = await s.crawl("http://viejo.test/", delay=0)
     assert r["redirected_to"] == "https://nuevo.test/"
     assert r["pages_crawled"] == 2 and r["duplicates_skipped"] == 1
+    for p in r["pages"]:     # cada página trae su estimación de tokens y un extracto
+        assert p["tokens_estimated"] > 0 and 0 < len(p["markdown"]) <= 2000
 
 
 @respx.mock

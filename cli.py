@@ -1,7 +1,7 @@
 """
 Interfaz de línea de comandos para agentes. Siempre imprime JSON por stdout.
 
-  python cli.py scrape URL [--offset N] [--max-chars N] [--js|--no-js] [--full] ...
+  python cli.py scrape URL [--offset N] [--max-tokens N | --max-chars N] [--js|--no-js] [--full] ...
   python cli.py map URL [--search "palabras"] [--limit N]
   python cli.py crawl URL [--max-depth N] [--max-pages N] [--include REGEX] [--exclude REGEX] [--max-time S] ...
 
@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from scraper import MAX_CONCURRENCY, Scraper, accept_language, paginate, parse_actions, parse_since  # noqa: E402
+from scraper import DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, Scraper, accept_language, paginate, parse_actions, parse_since  # noqa: E402
 
 COMMANDS = {"scrape", "map", "crawl"}
 
@@ -64,6 +64,16 @@ def _since(value: str) -> str:
     return value
 
 
+def _non_negative(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"no es un entero: {value!r}") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError("no puede ser negativo")
+    return n
+
+
 def _concurrency(value: str) -> int:
     try:
         n = int(value)
@@ -95,7 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
     js.add_argument("--js", action="store_true", help="Forzar navegador (Playwright)")
     js.add_argument("--no-js", action="store_true", help="Nunca usar navegador")
     s.add_argument("--full", action="store_true", help="Página completa, no solo el contenido principal")
-    s.add_argument("--max-chars", type=int, default=15000, help="Tamaño de la ventana de Markdown (15000; 0 = todo)")
+    size = s.add_mutually_exclusive_group()
+    size.add_argument("--max-tokens", type=_non_negative, default=DEFAULT_MAX_TOKENS,
+                      help=f"Tamaño de la ventana de Markdown en tokens estimados ({DEFAULT_MAX_TOKENS}; 0 = todo)")
+    size.add_argument("--max-chars", type=_non_negative, default=None,
+                      help="Tamaño de la ventana en caracteres, en lugar de tokens (0 = todo)")
     s.add_argument("--offset", type=int, default=0, help="Posición inicial; usa next_offset de la respuesta anterior")
     s.add_argument("--content-hash", default=None,
                    help="content_hash de la respuesta anterior; si la página cambió se marca content_changed")
@@ -164,7 +178,11 @@ async def run(args) -> dict:
                     Path(args.save).parent.mkdir(parents=True, exist_ok=True)
                     Path(args.save).write_text(full, encoding="utf-8")
                     res["saved_to"] = str(Path(args.save).resolve())
-                page = paginate(full, args.offset, args.max_chars, expected_hash=args.content_hash)
+                if args.max_chars is not None:     # ventana por caracteres, si se pidió
+                    page = paginate(full, args.offset, args.max_chars, expected_hash=args.content_hash)
+                else:
+                    page = paginate(full, args.offset, expected_hash=args.content_hash,
+                                    max_tokens=args.max_tokens)
                 if page.get("content_changed"):
                     note = ("La página cambió desde la llamada anterior (content_hash distinto): "
                             "los offsets previos ya no son fiables; vuelve a empezar desde offset 0.")

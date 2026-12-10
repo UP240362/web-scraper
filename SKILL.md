@@ -52,7 +52,8 @@ python cli.py https://ejemplo.com/articulo            # atajo equivalente
 
 | Bandera | Para qué |
 |---|---|
-| `--max-chars N` | Tamaño de la ventana de Markdown (15000 por defecto; 0 = todo) |
+| `--max-tokens N` | Tamaño de la ventana de Markdown en tokens estimados (4000 por defecto; 0 = todo) |
+| `--max-chars N` | Lo mismo, medido en caracteres en vez de tokens (no se combina con `--max-tokens`) |
 | `--offset N` | Leer la siguiente parte: pasa el `next_offset` de la respuesta anterior |
 | `--content-hash H` | Junto con `--offset`: el `content_hash` de la respuesta anterior, para detectar si la página cambió |
 | `--js` / `--no-js` | Forzar o prohibir el navegador. Por defecto es automático |
@@ -94,6 +95,7 @@ así que los sitios en latin-1 salen con acentos correctos. Los enlaces del Mark
   "links": ["enlaces internos normalizados"], "links_total": 42,
   "external_links": ["..."], "external_links_total": 7,
   "offset": 0, "total_chars": 48210, "next_offset": 14873, "truncated": true,
+  "tokens_estimated": 3961, "total_tokens_estimated": 12840,
   "content_hash": "3f1c9a0b7e24d815",
   "markdown": "# Título\n\n..."
 }
@@ -103,6 +105,11 @@ así que los sitios en latin-1 salen con acentos correctos. Los enlaces del Mark
   `--offset <next_offset> --content-hash <content_hash>` solo si lo necesitas. Cuando `next_offset`
   es null ya leíste todo. Si la respuesta trae `"content_changed": true`, la página cambió entre
   llamadas: los offsets anteriores ya no sirven; vuelve a leer desde `--offset 0`.
+  Los offsets son posiciones de carácter aunque la ventana se mida en tokens.
+- **Tokens:** `tokens_estimated` (esta parte) y `total_tokens_estimated` (todo el documento) son
+  una estimación sin tokenizador exacto: suelen pasarse un 10 % y rara vez se quedan cortos más
+  de un 10-15 % (lo más bajo, en prosa italiana). Sirven para decidir cuánto leer, no como cifra exacta. A igual número de caracteres,
+  el japonés, el chino o el ruso ocupan bastantes más tokens que el español o el inglés.
 - **Error:** `success: false` trae `error` y, si lo hubo, `status`. Un 404 no tiene arreglo.
   Con `"blocked": true` el sitio mostró un captcha o un muro anti-bots: dilo al usuario y busca
   otra fuente. No intentes saltarte la protección.
@@ -204,7 +211,7 @@ Responde con `pages_crawled`, `pages_failed`, `pending_urls`
 (lo que quedó sin visitar por el límite o el tiempo), `skipped_by_robots`, `duplicates_skipped`
 (URLs que redirigían a una página ya guardada), `partial`, `elapsed_s`, `crawl_delay` (si el
 sitio lo pide) y `pages` (cada una con
-`url`, `final_url` si redirigió, `depth`, `title`, `chars`, `markdown` recortado y `file` si usaste
+`url`, `final_url` si redirigió, `depth`, `title`, `chars`, `tokens_estimated`, `markdown` recortado y `file` si usaste
 `--out-dir`). `success` es false si no se pudo leer ninguna página. Con `--out-dir` se escribe
 `index.jsonl` página a página (sirve aunque el proceso se corte) y `index.json` al final.
 
@@ -241,7 +248,9 @@ una página.
 
 ## Buenas prácticas
 
-- Empieza con el `--max-chars` por defecto y pagina solo si hace falta.
+- Empieza con la ventana por defecto (4000 tokens) y pagina solo si hace falta. Mira
+  `total_tokens_estimated` antes de leer un documento entero: si es enorme, busca la sección que
+  necesitas en vez de leerlo todo. Si te queda poco contexto, baja `--max-tokens`.
 - Si el Markdown sale vacío o es solo un menú, reintenta con `--js` y, si hace falta,
   `--wait-for` con el selector del contenido.
 - Mantén `--delay` y `--concurrency` bajos en sitios pequeños. No rastrees sitios que lo prohíban.
