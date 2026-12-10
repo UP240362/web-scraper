@@ -28,9 +28,9 @@ python -m pip install -r requirements-pdf.txt
 
 ## Desarrollo
 
-El entorno virtual vive **fuera** de la carpeta del proyecto, porque esta está en OneDrive y
-sincronizar los miles de archivos de un `.venv` hace todo lento y puede bloquearlos mientras se
-usan:
+Se recomienda crear el entorno virtual **fuera** de la carpeta del proyecto si esta está en una
+carpeta sincronizada (OneDrive, Dropbox, iCloud): sincronizar los miles de archivos de un `.venv`
+hace todo lento y puede bloquearlos mientras se usan.
 
 ```powershell
 python -m venv $HOME\.venvs\web-scraper
@@ -61,6 +61,11 @@ Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.tx
 | `SCRAPER_REQUIRE_BROWSER=1` | En los tests: fallar (en vez de saltarse) si no hay Chromium |
 | `SCRAPER_ACCEPT_LANGUAGE` | Idioma pedido a los sitios (por defecto `es-MX,es;q=0.9,en;q=0.8`; `--lang` tiene prioridad) |
 | `SCRAPER_ALLOW_PRIVATE=1` | Permitir localhost y redes internas (bloqueadas por defecto contra SSRF) |
+
+## Licencia
+
+El código de este repositorio se publica con licencia [MIT](LICENSE): puedes usarlo, modificarlo
+y redistribuirlo libremente, también con fines comerciales, conservando el aviso de copyright.
 
 ## Licencias de las dependencias
 
