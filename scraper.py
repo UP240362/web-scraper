@@ -32,6 +32,7 @@ import unicodedata
 import zlib
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
@@ -52,6 +53,104 @@ DEFAULT_HEADERS = {
     "Accept-Language": DEFAULT_ACCEPT_LANGUAGE,
 }
 MAX_CONCURRENCY = 10          # tope de descargas simultáneas en crawl, por cortesía con el sitio
+MAX_ACTIONS = 20              # acciones de página por llamada
+MAX_ACTION_WAIT_MS = 10_000   # tope de una acción {"wait": ms}
+MAX_TYPE_CHARS = 2_000        # tope del texto de una acción {"type": ...}
+SCROLL_BOTTOM_ROUNDS = 10     # vueltas de {"scroll": "bottom"} (scroll infinito)
+
+# Acción -> claves adicionales que admite
+ACTION_KINDS: dict[str, tuple[str, ...]] = {
+    "click": (), "type": ("text",), "press": ("selector",), "scroll": (), "wait": (), "wait_for": (),
+}
+
+
+def parse_actions(value) -> list[dict]:
+    """Valida y normaliza las acciones de página (JSON en texto, un dict o una lista de dicts).
+
+    Acciones: {"click": sel}, {"type": sel, "text": "..."}, {"press": "Enter", "selector": sel?},
+    {"scroll": "bottom" | píxeles}, {"wait": ms}, {"wait_for": sel}. Lanza ValueError si algo no cuadra."""
+    if value is None or value == "" or value == []:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as e:
+            raise ValueError(f"Las acciones no son JSON válido: {e}") from None
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, list):
+        raise ValueError("Las acciones deben ser una lista JSON de objetos, p. ej. [{\"click\": \"#mas\"}].")
+    if len(value) > MAX_ACTIONS:
+        raise ValueError(f"Demasiadas acciones ({len(value)}); el máximo es {MAX_ACTIONS}.")
+
+    def selector(i, v, what="selector"):
+        if not isinstance(v, str) or not v.strip() or len(v) > 500:
+            raise ValueError(f"Acción {i}: el {what} debe ser un texto no vacío (máx. 500 caracteres).")
+        return v.strip()
+
+    out = []
+    for i, a in enumerate(value, 1):
+        if not isinstance(a, dict):
+            raise ValueError(f"Acción {i}: debe ser un objeto JSON, p. ej. {{\"click\": \"#mas\"}}.")
+        kinds = [k for k in ACTION_KINDS if k in a]
+        if len(kinds) != 1:
+            raise ValueError(f"Acción {i}: usa exactamente una de {', '.join(ACTION_KINDS)}.")
+        kind = kinds[0]
+        extra = set(a) - {kind, *ACTION_KINDS[kind]}
+        if extra:
+            raise ValueError(f"Acción {i}: clave no admitida para {kind!r}: {', '.join(sorted(extra))}.")
+        v = a[kind]
+        if kind in ("click", "wait_for"):
+            out.append({kind: selector(i, v)})
+        elif kind == "type":
+            text = a.get("text")
+            if not isinstance(text, str) or len(text) > MAX_TYPE_CHARS:
+                raise ValueError(f"Acción {i}: 'type' necesita \"text\" (texto de hasta {MAX_TYPE_CHARS} caracteres).")
+            out.append({"type": selector(i, v), "text": text})
+        elif kind == "press":
+            if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9+]{1,40}", v):
+                raise ValueError(f"Acción {i}: 'press' espera una tecla como \"Enter\" o \"Control+a\".")
+            act = {"press": v}
+            if "selector" in a:
+                act["selector"] = selector(i, a["selector"])
+            out.append(act)
+        elif kind == "scroll":
+            if v == "bottom":
+                out.append({"scroll": "bottom"})
+            elif isinstance(v, int) and not isinstance(v, bool) and -100_000 <= v <= 100_000 and v:
+                out.append({"scroll": v})
+            else:
+                raise ValueError(f"Acción {i}: 'scroll' espera \"bottom\" o un número de píxeles (±100000).")
+        else:  # wait
+            if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= MAX_ACTION_WAIT_MS:
+                raise ValueError(f"Acción {i}: 'wait' espera milisegundos entre 0 y {MAX_ACTION_WAIT_MS}.")
+            out.append({"wait": v})
+    return out
+
+
+def describe_action(a: dict) -> str:
+    """Texto corto de una acción para los avisos (sin el texto tecleado, que puede ser largo)."""
+    kind = next(k for k in ACTION_KINDS if k in a)
+    if kind == "type":
+        return f"type {a['type']!r}"
+    if kind == "press" and a.get("selector"):
+        return f"press {a['press']!r} en {a['selector']!r}"
+    return f"{kind} {a[kind]!r}"
+
+
+def actions_budget_s(actions: list[dict], step_ms: int) -> float:
+    """Segundos que pueden llegar a tardar las acciones (para el plazo total del navegador)."""
+    total = 0.0
+    for a in actions:
+        if "wait" in a:
+            total += a["wait"] / 1000
+        elif a.get("scroll") == "bottom":
+            total += SCROLL_BOTTOM_ROUNDS * 1.0
+        elif "scroll" in a:
+            total += 0.5
+        else:   # click / type / press / wait_for: hasta un paso completo más la espera a que se asiente
+            total += step_ms / 1000 + 5
+    return total
 
 # Etiqueta de idioma: '*' o 2-3 letras más subetiquetas (en, en-US, es-419, zh-Hant-TW).
 # Solo espacios y tabuladores entre elementos: nunca saltos de línea dentro de un encabezado.
@@ -634,6 +733,82 @@ def _pdf_pymupdf4llm(data: bytes, max_pages: int) -> tuple[str, dict]:
         doc.close()
 
 
+# --------------------------------------------------------------------------- #
+# Fechas de sitemap (<lastmod>, formato W3C Datetime)
+# --------------------------------------------------------------------------- #
+
+_W3C_DATE = re.compile(
+    r"(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?"
+    r"\s*(Z|[+-]\d{2}:?\d{2})?)?)?)?")
+_RELATIVE = re.compile(r"(\d{1,4})\s*([dwmy])", re.I)
+_RELATIVE_DAYS = {"d": 1, "w": 7, "m": 30, "y": 365}
+
+
+def parse_w3c_date(value: str | None) -> datetime | None:
+    """<lastmod> -> datetime en UTC. Admite YYYY, YYYY-MM, YYYY-MM-DD y fecha con hora y zona.
+    Sin zona horaria se asume UTC. Devuelve None si no es una fecha reconocible."""
+    m = _W3C_DATE.fullmatch((value or "").strip())
+    if not m:
+        return None
+    y, mo, d, hh, mi, ss, tz = m.groups()
+    try:
+        dt = datetime(int(y), int(mo or 1), int(d or 1), int(hh or 0), int(mi or 0), int(ss or 0),
+                      tzinfo=timezone.utc)
+        if tz and tz != "Z":
+            sign = 1 if tz[0] == "+" else -1
+            digits = tz[1:].replace(":", "")
+            dt -= sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+    except (ValueError, OverflowError):   # p. ej. 0001-01-01T00:00+01:00 (DateTime.MinValue de .NET)
+        return None
+    return dt
+
+
+def format_w3c_date(dt: datetime) -> str:
+    """Fecha corta si no hay hora; si la hay, ISO en UTC (2024-05-01T10:30:00Z)."""
+    if (dt.hour, dt.minute, dt.second) == (0, 0, 0):
+        return dt.strftime("%Y-%m-%d")
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_since(value: str, now: datetime | None = None) -> datetime:
+    """Fecha de corte para map --since: '2024-05-01', '2024-05-01T10:00Z' o relativa
+    ('7d', '2w', '3m', '1y': días, semanas, meses de 30 días, años de 365 días)."""
+    text = (value or "").strip()
+    m = _RELATIVE.fullmatch(text)
+    if m:
+        now = now or datetime.now(timezone.utc)
+        try:
+            cutoff = now - timedelta(days=int(m.group(1)) * _RELATIVE_DAYS[m.group(2).lower()])
+        except OverflowError:
+            raise ValueError(f"Fecha relativa fuera de rango: {value!r}.") from None
+        # Días completos: un <lastmod> sin hora del día de corte (00:00) debe entrar
+        return cutoff.replace(hour=0, minute=0, second=0, microsecond=0)
+    dt = parse_w3c_date(text)
+    if dt is None:
+        raise ValueError(f"Fecha no válida: {value!r}. Usa 2024-05-01 o algo relativo como 7d, 2w, 3m o 1y.")
+    return dt
+
+
+_SITEMAP_ENTRY = re.compile(r"<(url|sitemap)\b[^>]*>(.*?)</\1\s*>", re.I | re.S)
+_SITEMAP_LOC = re.compile(r"<loc>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</loc>", re.I | re.S)
+_SITEMAP_LASTMOD = re.compile(r"<lastmod>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</lastmod>", re.I | re.S)
+
+
+def parse_sitemap(xml: str) -> tuple[bool, list[tuple[str, datetime | None]]]:
+    """(es_índice, [(loc, lastmod)]) de un sitemap o un índice de sitemaps."""
+    is_index = re.search(r"<sitemapindex", xml, re.I) is not None
+    entries = []
+    for _, body in _SITEMAP_ENTRY.findall(xml):
+        loc = _SITEMAP_LOC.search(body)
+        if loc:
+            lastmod = _SITEMAP_LASTMOD.search(body)
+            entries.append((html_lib.unescape(loc.group(1).strip()),
+                            parse_w3c_date(html_lib.unescape(lastmod.group(1))) if lastmod else None))
+    if not entries:   # XML atípico (sin <url>/<sitemap>): al menos las <loc>, sin fechas
+        entries = [(html_lib.unescape(loc.strip()), None) for loc in _SITEMAP_LOC.findall(xml)]
+    return is_index, entries
+
+
 def content_hash(text: str) -> str:
     """Huella corta del Markdown completo: si cambia entre llamadas, los offsets ya no cuadran."""
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
@@ -681,6 +856,7 @@ class FetchResult:
     method: str = "http"
     screenshot: str | None = None
     warning: str | None = None
+    actions_done: int | None = None   # acciones de página completadas (None = no se pidieron)
     blocked_private: bool = False   # se negó por apuntar a una dirección interna (SSRF)
 
 
@@ -827,6 +1003,9 @@ class Scraper:
         if host not in self._host_checks:
             if is_non_public_ip(host):
                 reason = f"{host} es una dirección interna"
+            elif host == "localhost" or host.endswith(".localhost"):
+                # Siempre es la propia máquina (RFC 6761), resuelva como resuelva nuestro DNS
+                reason = f"{host} es la propia máquina"
             else:
                 bad = [ip for ip in await self._resolve(host) if is_non_public_ip(ip)]
                 reason = f"{host} resuelve a la dirección interna {bad[0]}" if bad else None
@@ -995,17 +1174,111 @@ class Scraper:
         wait_ms: int = 0,
         screenshot_path: str | None = None,
         timeout_ms: int | None = None,
+        actions: list[dict] | None = None,
     ) -> FetchResult:
         timeout_ms = timeout_ms or int(self.timeout * 1000)
-        # goto + networkidle + wait_for + wait_ms + captura, con margen
-        deadline = (timeout_ms * (3 if wait_for else 2) + wait_ms) / 1000 + 15
+        actions = parse_actions(actions)
+        step_ms = min(timeout_ms, 15_000)
+        # goto + networkidle + wait_for + wait_ms + acciones + captura, con margen
+        deadline = ((timeout_ms * (3 if wait_for else 2) + wait_ms) / 1000 + 15
+                    + actions_budget_s(actions, step_ms))
         try:
             return await asyncio.wait_for(
-                self._fetch_browser(url, wait_for, wait_ms, screenshot_path, timeout_ms), timeout=deadline)
+                self._fetch_browser(url, wait_for, wait_ms, screenshot_path, timeout_ms, actions),
+                timeout=deadline)
         except asyncio.TimeoutError:
             return FetchResult(url=url, method="browser", error=f"timeout del navegador (más de {deadline:.0f} s)")
 
-    async def _fetch_browser(self, url, wait_for, wait_ms, screenshot_path, timeout_ms) -> FetchResult:
+    @staticmethod
+    def _track_navigation(page) -> dict:
+        """Cuenta las peticiones de navegación del marco principal y guarda la última respuesta
+        de documento: así se sabe si una acción hizo navegar y con qué código HTTP terminó."""
+        nav = {"requests": 0, "committed": 0, "response": None}
+
+        def on_request(req):
+            with contextlib.suppress(Exception):
+                if req.is_navigation_request() and req.frame == page.main_frame:
+                    nav["requests"] += 1
+
+        def on_response(resp):
+            with contextlib.suppress(Exception):
+                if resp.request.is_navigation_request() and resp.frame == page.main_frame:
+                    nav["response"] = resp
+
+        def on_navigated(frame):
+            if frame == page.main_frame:
+                nav["committed"] += 1
+
+        page.on("request", on_request)
+        page.on("response", on_response)
+        page.on("framenavigated", on_navigated)
+        return nav
+
+    @staticmethod
+    async def _settle(page, nav: dict | None = None, before: tuple[int, int] | None = None,
+                      timeout_ms: int = 5000) -> None:
+        """Tras un clic o una tecla: espera (con tope) a que la página termine de cargar o navegar.
+
+        Si la acción lanzó una navegación (aunque sea con un setTimeout breve o un formulario
+        lento), espera a que el documento nuevo sustituya al anterior antes de seguir."""
+        if nav is not None and before is not None:
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            # ¿Empezó una navegación? Margen corto para clics que navegan con retraso
+            while nav["requests"] == before[0] and loop.time() - start < 1.0:
+                await asyncio.sleep(0.05)
+            if nav["requests"] > before[0]:
+                limit = start + timeout_ms / 1000
+                while nav["committed"] == before[1] and loop.time() < limit:
+                    await asyncio.sleep(0.05)
+        with contextlib.suppress(Exception):
+            await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+        with contextlib.suppress(Exception):
+            await page.wait_for_load_state("networkidle", timeout=timeout_ms)
+
+    async def _run_actions(self, page, actions: list[dict], step_ms: int,
+                           nav: dict | None = None) -> tuple[int, str | None]:
+        """Ejecuta las acciones en orden. Se detiene en la primera que falla y devuelve
+        (completadas, aviso). La página se extrae igualmente tal como haya quedado."""
+        for i, a in enumerate(actions, 1):
+            try:
+                before = (nav["requests"], nav["committed"]) if nav else None
+                if "click" in a:
+                    await page.click(a["click"], timeout=step_ms)
+                    await self._settle(page, nav, before, step_ms)
+                elif "type" in a:
+                    await page.fill(a["type"], a["text"], timeout=step_ms)
+                elif "press" in a:
+                    if a.get("selector"):
+                        await page.press(a["selector"], a["press"], timeout=step_ms)
+                    else:
+                        await page.keyboard.press(a["press"])
+                    await self._settle(page, nav, before, step_ms)
+                elif a.get("scroll") == "bottom":
+                    # Scroll infinito: baja hasta que la altura deja de crecer (con tope de vueltas)
+                    last = None
+                    for _ in range(SCROLL_BOTTOM_ROUNDS):
+                        await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+                        await page.wait_for_timeout(800)
+                        height = await page.evaluate("document.documentElement.scrollHeight")
+                        if height == last:
+                            break
+                        last = height
+                elif "scroll" in a:
+                    await page.evaluate("y => window.scrollBy(0, y)", a["scroll"])
+                    await page.wait_for_timeout(300)
+                elif "wait" in a:
+                    await page.wait_for_timeout(a["wait"])
+                elif "wait_for" in a:
+                    await page.wait_for_selector(a["wait_for"], timeout=step_ms)
+            except Exception as e:  # noqa: BLE001 - se devuelve lo que haya en la página
+                detail = (str(e).splitlines()[0] if str(e) else type(e).__name__).rstrip(".")
+                return i - 1, (f"La acción {i} ({describe_action(a)}) falló: {detail}. "
+                               "Se devuelve la página tal como quedó.")
+        return len(actions), None
+
+    async def _fetch_browser(self, url, wait_for, wait_ms, screenshot_path, timeout_ms,
+                             actions: list[dict] | None = None) -> FetchResult:
         r = FetchResult(url=url, method="browser")
         reason = await self.blocked_reason(url)
         if reason:
@@ -1033,6 +1306,7 @@ class Scraper:
                         await route.continue_()
                 await context.route("**/*", _filter)
             page = await context.new_page()
+            nav = self._track_navigation(page)
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:  # networkidle con tope: muchas SPAs nunca quedan 100 % inactivas
                 await page.wait_for_load_state("networkidle", timeout=min(10000, timeout_ms))
@@ -1046,6 +1320,12 @@ class Scraper:
                                  f"({type(e).__name__}); se devuelve lo que había cargado.")
             if wait_ms:
                 await page.wait_for_timeout(wait_ms)
+            if actions:
+                r.actions_done, warn = await self._run_actions(page, actions, min(timeout_ms, 15_000), nav)
+                # Si las acciones llevaron a otro documento, el código HTTP es el de ese documento
+                resp = nav["response"] or resp
+                if warn:
+                    r.warning = f"{r.warning} {warn}" if r.warning else warn
             r.status = resp.status if resp else None
             r.final_url = page.url
             r.content_type = (resp.headers.get("content-type", "") if resp else "text/html").lower()
@@ -1069,10 +1349,12 @@ class Scraper:
         return r
 
     # ---------- Scrape ----------
-    def _cache_key(self, target, render_js, only_main_content, wait_for=None, wait_ms=0) -> str:
+    def _cache_key(self, target, render_js, only_main_content, wait_for=None, wait_ms=0, actions=None) -> str:
         # El idioma forma parte de la clave: la versión en inglés no debe servir la española
-        return json.dumps([target, render_js, only_main_content, wait_for, wait_ms,
-                           self.headers.get("Accept-Language", "")])
+        key = [target, render_js, only_main_content, wait_for, wait_ms, self.headers.get("Accept-Language", "")]
+        if actions:   # solo si hay acciones, para no invalidar la caché existente
+            key.append(actions)
+        return json.dumps(key, sort_keys=True)
 
     def is_cached(self, url: str, render_js: bool | None = None, only_main_content: bool = True) -> bool:
         target = clean_url(url)
@@ -1087,19 +1369,28 @@ class Scraper:
         wait_ms: int = 0,
         screenshot_path: str | None = None,
         use_cache: bool = True,
+        actions: list[dict] | str | None = None,
     ) -> dict:
-        """Devuelve un dict con el documento completo (sin paginar). Nunca lanza excepciones."""
+        """Devuelve un dict con el documento completo (sin paginar). Nunca lanza excepciones.
+
+        `actions` (ver parse_actions) se ejecutan en el navegador antes de extraer el contenido:
+        pulsar «cargar más», cambiar de pestaña, bajar en un scroll infinito, buscar..."""
+        try:
+            actions = parse_actions(actions)
+        except ValueError as e:
+            return {"success": False, "url": url, "error": str(e)}
         try:
             return await self._scrape(url, render_js, only_main_content, wait_for, wait_ms,
-                                      screenshot_path, use_cache)
+                                      screenshot_path, use_cache, actions)
         except Exception as e:  # noqa: BLE001 - un fallo de conversión no debe tumbar un crawl
             return {"success": False, "url": url, "error": f"{type(e).__name__}: {e}"}
 
-    async def _scrape(self, url, render_js, only_main_content, wait_for, wait_ms, screenshot_path, use_cache):
+    async def _scrape(self, url, render_js, only_main_content, wait_for, wait_ms, screenshot_path, use_cache,
+                      actions=None):
         target = clean_url(url)
         if not target:
             return {"success": False, "url": url, "error": "URL inválida (solo http/https)"}
-        key = self._cache_key(target, render_js, only_main_content, wait_for, wait_ms)
+        key = self._cache_key(target, render_js, only_main_content, wait_for, wait_ms, actions)
         if use_cache and not screenshot_path:
             cached = self.cache.get(key)
             if cached:
@@ -1116,14 +1407,15 @@ class Scraper:
 
         if render_js is False:
             need_browser = False
-            if wait_for or screenshot_path:
-                warnings.append("--wait-for y --screenshot necesitan navegador; se ignoraron por --no-js.")
+            if wait_for or screenshot_path or actions:
+                warnings.append("--wait-for, --screenshot y --actions necesitan navegador; "
+                                "se ignoraron por --no-js.")
         else:
             need_browser = (
                 render_js is True
                 or res is None
                 or (res.error is not None and res.status not in (404, 410) and not res.no_browser)
-                or bool(wait_for or screenshot_path)
+                or bool(wait_for or screenshot_path or actions)
             )
             if not need_browser and res.error is None and res.kind == "html" and res.text is not None:
                 # Una sola pasada: decide si hace falta navegador y, si no, ya trae la conversión
@@ -1133,7 +1425,7 @@ class Scraper:
                 need_browser = converted["spa"] or converted["blocked"]
         # PDF, JSON, texto o binario nunca necesitan navegador
         if need_browser and not (res and res.error is None and res.kind != "html"):
-            br = await self.fetch_browser(target, wait_for, wait_ms, screenshot_path)
+            br = await self.fetch_browser(target, wait_for, wait_ms, screenshot_path, actions=actions)
             if res is None and br.error:
                 # --js con un PDF/JSON: Chromium no los muestra (p. ej. "Download is starting")
                 alt = await self.fetch_http(target)
@@ -1142,12 +1434,17 @@ class Scraper:
             if br is not None:
                 if br.error and res is not None and res.error:
                     br.error = f"http: {res.error}; navegador: {br.error}"
-                if not br.error or res is None or res.text is None:
+                # Si el navegador llegó a ejecutar las acciones, su resultado manda aunque sea un
+                # error (p. ej. un clic que lleva a un 404): la versión HTTP no refleja lo pedido
+                if not br.error or res is None or res.text is None or (actions and br.actions_done is not None):
                     res = br
                 else:
                     res.method = "http (navegador falló: " + br.error + ")"
                     if br.warning:
                         warnings.append(br.warning)
+                    if actions:
+                        warnings.append("No se ejecutaron las acciones porque el navegador falló; "
+                                        "se devuelve la página sin ellas.")
 
         if res.warning:
             warnings.append(res.warning)
@@ -1155,6 +1452,9 @@ class Scraper:
                      "status": res.status, "method": res.method, "content_type": res.content_type}
         if res.screenshot:
             out["screenshot"] = res.screenshot
+        if actions:
+            out["actions_done"] = res.actions_done or 0
+            out["actions_total"] = len(actions)
 
         if res.error:
             out["error"] = res.error
@@ -1191,7 +1491,8 @@ class Scraper:
 
         if warnings:
             out["warning"] = " ".join(warnings)
-        if out["success"] and use_cache:
+        # Si alguna acción falló, no se guarda: la próxima llamada debe volver a intentarlo
+        if out["success"] and use_cache and (not actions or out["actions_done"] == len(actions)):
             self.cache.set(key, {k: v for k, v in out.items() if k not in ("screenshot", "warning")})
         return out
 
@@ -1249,10 +1550,24 @@ class Scraper:
         include_subdomains: bool = False,
         use_sitemap: bool = True,
         respect_robots: bool = True,
+        since: str | datetime | None = None,
+        sort: str = "default",
     ) -> dict:
+        """URLs de un sitio (sitemap + enlaces de la portada), sin descargarlas.
+
+        `since` deja solo las URLs cuyo <lastmod> del sitemap sea igual o posterior (las que no
+        tienen fecha se descartan). `sort="lastmod"` ordena de más reciente a más antigua."""
         target = clean_url(url)
         if not target:
             return {"success": False, "url": url, "error": "URL inválida"}
+        if sort not in ("default", "lastmod"):
+            return {"success": False, "url": url, "error": f"sort no válido: {sort!r} (default o lastmod)"}
+        try:
+            cutoff = parse_since(since) if isinstance(since, str) else since
+        except ValueError as e:
+            return {"success": False, "url": url, "error": str(e)}
+        if cutoff is not None and cutoff.tzinfo is None:
+            cutoff = cutoff.replace(tzinfo=timezone.utc)
 
         # Primero la portada: si redirige a otro host (http->https, a .com.mx...), ese es el sitio real
         page = await self.scrape(url, only_main_content=True)
@@ -1264,13 +1579,14 @@ class Scraper:
         root = f"{p.scheme}://{p.netloc}"
 
         found: dict[str, str] = {}
+        lastmods: dict[str, datetime] = {}
         sources: dict[str, int] = {}
         keys: set[str] = set()
         rules = await self.robots(base) if (use_sitemap or respect_robots) else None
         base_host = urlparse(base).netloc
         skipped_robots = 0
 
-        def add(u: str | None, src: str):
+        def add(u: str | None, src: str, lastmod: datetime | None = None):
             nonlocal skipped_robots
             if u and same_site(u, base, include_subdomains) and dedupe_key(u) not in keys:
                 keys.add(dedupe_key(u))
@@ -1282,9 +1598,12 @@ class Scraper:
                     return
                 found[u] = src
                 sources[src] = sources.get(src, 0) + 1
+                if lastmod is not None:
+                    lastmods[u] = lastmod
 
-        # Con --search leemos más del sitemap: el filtro se aplica después
-        cap = 10_000 if search else limit * 3
+        # Con --search, --since o --sort leemos más del sitemap: el filtro/orden se aplica después
+        cap = 10_000 if (search or cutoff is not None or sort == "lastmod") else limit * 3
+        sitemaps_skipped_old = 0
         if use_sitemap:
             queue = deque(rules.sitemaps or [f"{root}/sitemap.xml", f"{root}/sitemap_index.xml"])
             seen_maps: set[str] = set()
@@ -1296,14 +1615,16 @@ class Scraper:
                 xml = await self._get_text(sm)
                 if not xml:
                     continue
-                locs = re.findall(r"<loc>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</loc>", xml, re.I | re.S)
-                is_index = re.search(r"<sitemapindex", xml, re.I) is not None
-                for loc in locs:
-                    loc = html_lib.unescape(loc.strip())
+                is_index, entries = parse_sitemap(xml)
+                for loc, lastmod in entries:
                     if is_index:
+                        # Un sitemap hijo sin cambios desde la fecha de corte no puede traer URLs nuevas
+                        if cutoff is not None and lastmod is not None and lastmod < cutoff:
+                            sitemaps_skipped_old += 1
+                            continue
                         queue.append(loc)
                     else:
-                        add(clean_url(loc), "sitemap")
+                        add(clean_url(loc), "sitemap", lastmod)
         from_sitemap = sources.get("sitemap", 0)
 
         # Siempre añade los enlaces de la propia página (cubre sitios sin sitemap)
@@ -1316,13 +1637,29 @@ class Scraper:
                     "status": page.get("status"), "urls": [], "total_found": 0, "sources": sources}
 
         urls = list(found)
+        filtered_by_date = 0
+        if cutoff is not None:
+            kept = [u for u in urls if u in lastmods and lastmods[u] >= cutoff]
+            filtered_by_date = len(urls) - len(kept)
+            urls = kept
         if search:
             terms = [_fold(t) for t in search.split()]
             scored = [(sum(t in _fold(unquote(u)) for t in terms), u) for u in urls]
             urls = [u for s, u in sorted(scored, key=lambda x: -x[0]) if s > 0]
+        if sort == "lastmod":   # orden estable: sin fecha al final, en el orden que tenían
+            oldest = datetime.min.replace(tzinfo=timezone.utc)
+            urls.sort(key=lambda u: (u in lastmods, lastmods.get(u, oldest)), reverse=True)
         total = len(urls)
         out = {"success": True, "url": url, "total_found": total, "sources": sources,
                "urls": urls[:limit], "truncated": total > limit, "skipped_by_robots": skipped_robots}
+        dated = {u: format_w3c_date(lastmods[u]) for u in out["urls"] if u in lastmods}
+        if dated:
+            out["lastmod"] = dated
+        if cutoff is not None:
+            out["since"] = format_w3c_date(cutoff)
+            out["filtered_by_date"] = filtered_by_date
+            if sitemaps_skipped_old:
+                out["sitemaps_skipped_old"] = sitemaps_skipped_old
         if base != target:
             out["redirected_to"] = base
         warnings = []
@@ -1331,6 +1668,9 @@ class Scraper:
         if respect_robots and rules is not None and rules.status == "unreachable":
             warnings.append(f"robots.txt no respondió ({rules.detail}): las URLs no se filtraron y "
                             "crawl se negará a rastrear este sitio.")
+        if (cutoff is not None or sort == "lastmod") and not lastmods:
+            warnings.append("El sitemap no trae fechas <lastmod>: no se puede filtrar ni ordenar por fecha"
+                            + (" (por eso no quedó ninguna URL)." if cutoff is not None else "."))
         if warnings:
             out["warning"] = " ".join(warnings)
         return out

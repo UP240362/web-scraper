@@ -34,10 +34,38 @@ jobs:
       - name: pyflakes
         run: python -m pyflakes scraper.py cli.py tests
 
-      # Los tests no usan la red ni un navegador real (respx + sustituto), así que no hace
-      # falta `playwright install`.
+      # Sin red ni navegador real (respx + sustituto); los de Chromium van en el job «browser»
       - name: pytest
-        run: python -m pytest -q
+        run: python -m pytest -q -m "not browser"
+
+  browser:
+    name: Chromium real · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      SCRAPER_REQUIRE_BROWSER: "1"   # sin navegador, los tests fallan en vez de saltarse
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements*.txt
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements-dev.txt
+      - name: Instalar Chromium (Linux, con dependencias del sistema)
+        if: runner.os == 'Linux'
+        run: python -m playwright install --with-deps chromium
+      - name: Instalar Chromium (Windows)
+        if: runner.os == 'Windows'
+        run: python -m playwright install chromium
+      - name: pytest -m browser
+        run: python -m pytest -q -m browser
 
   lockfile:
     name: lock instalable (py3.13 · windows)

@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from scraper import MAX_CONCURRENCY, Scraper, accept_language, paginate  # noqa: E402
+from scraper import MAX_CONCURRENCY, Scraper, accept_language, paginate, parse_actions, parse_since  # noqa: E402
 
 COMMANDS = {"scrape", "map", "crawl"}
 
@@ -38,6 +38,27 @@ class JsonArgumentParser(argparse.ArgumentParser):
 def _lang(value: str) -> str:
     try:
         accept_language(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return value
+
+
+def _actions(value: str) -> list[dict]:
+    """JSON en línea o @ruta a un archivo .json con la lista de acciones."""
+    if value.startswith("@"):
+        try:
+            value = Path(value[1:]).read_text(encoding="utf-8-sig")
+        except OSError as e:
+            raise argparse.ArgumentTypeError(f"no se pudo leer {value[1:]!r}: {e}") from None
+    try:
+        return parse_actions(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def _since(value: str) -> str:
+    try:
+        parse_since(value)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
     return value
@@ -81,6 +102,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wait-for", help="Selector CSS a esperar (activa el navegador)")
     s.add_argument("--wait-ms", type=int, default=0, help="Espera extra tras cargar, en ms (solo navegador)")
     s.add_argument("--screenshot", help="Guarda una captura de página completa en esta ruta .png")
+    s.add_argument("--actions", type=_actions, default=None,
+                   help='Acciones antes de extraer (activa el navegador), JSON o @archivo.json: '
+                        '[{"click": "#mas"}, {"scroll": "bottom"}, {"type": "#q", "text": "hola"}, '
+                        '{"press": "Enter"}, {"wait": 1000}, {"wait_for": ".resultado"}]')
     s.add_argument("--no-links", action="store_true", help="No incluir listas de enlaces")
     s.add_argument("--max-links", type=int, default=100, help="Máximo de enlaces por lista (100)")
     s.add_argument("--save", help="Guarda el Markdown completo en este archivo .md")
@@ -92,6 +117,12 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--subdomains", action="store_true", help="Incluir subdominios")
     m.add_argument("--no-sitemap", action="store_true", help="No leer robots.txt/sitemap.xml")
     m.add_argument("--ignore-robots", action="store_true", help="No quitar las URLs que robots.txt prohíbe")
+    m.add_argument("--since", type=_since, default=None,
+                   help="Solo URLs cuyo <lastmod> del sitemap sea igual o posterior: 2024-05-01 o relativo "
+                        "(7d, 2w, 3m, 1y). Las URLs sin fecha se descartan")
+    m.add_argument("--sort", choices=("default", "lastmod"), default="default",
+                   help="lastmod = más recientes primero según el sitemap (default: orden del sitio "
+                        "o relevancia con --search)")
 
     c = sub.add_parser("crawl", help="Recorre un sitio (BFS) y convierte cada página a Markdown")
     common(c)
@@ -125,7 +156,7 @@ async def run(args) -> dict:
             res = await s.scrape(
                 args.url, render_js=render, only_main_content=not args.full,
                 wait_for=args.wait_for, wait_ms=args.wait_ms,
-                screenshot_path=args.screenshot, use_cache=not args.no_cache,
+                screenshot_path=args.screenshot, use_cache=not args.no_cache, actions=args.actions,
             )
             if res.get("success"):
                 full = res.pop("markdown")
@@ -152,7 +183,7 @@ async def run(args) -> dict:
         if args.command == "map":
             return await s.map(args.url, search=args.search, limit=args.limit,
                                include_subdomains=args.subdomains, use_sitemap=not args.no_sitemap,
-                               respect_robots=not args.ignore_robots)
+                               respect_robots=not args.ignore_robots, since=args.since, sort=args.sort)
         return await s.crawl(
             args.url, max_depth=args.max_depth, max_pages=args.max_pages,
             include=args.include, exclude=args.exclude, concurrency=args.concurrency,

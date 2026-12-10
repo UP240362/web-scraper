@@ -34,6 +34,14 @@ async def test_loopback_and_metadata_blocked(no_browser):
 
 
 @respx.mock
+async def test_localhost_names_blocked_even_if_dns_says_nothing(no_browser):
+    async with Scraper(cache_ttl=0) as s:     # el DNS simulado no resuelve nada
+        for u in ("http://localhost:3000/", "http://api.localhost/", "http://LOCALHOST./x"):
+            r = await s.scrape(u)
+            assert r["blocked_private"] and "propia máquina" in r["error"], u
+
+
+@respx.mock
 async def test_hostname_resolving_to_private_blocked(fake_dns, no_browser):
     fake_dns["intranet.test"] = ["10.0.0.5"]
     fake_dns["mixto.test"] = ["93.184.216.34", "192.168.0.2"]

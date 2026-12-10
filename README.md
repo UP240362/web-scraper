@@ -39,7 +39,11 @@ python -m venv $HOME\.venvs\web-scraper
 & $HOME\.venvs\web-scraper\Scripts\python -m pyflakes scraper.py cli.py tests
 ```
 
-Los tests no usan la red: simulan HTTP con `respx` y el navegador con un sustituto.
+Los tests no usan internet: simulan HTTP con `respx` y el navegador con un sustituto. Los
+marcados `browser` (`tests/test_browser_real.py`) abren un Chromium real contra un servidor
+local para probar SPAs, `--wait-for`, acciones, capturas y el bloqueo de red interna; se saltan
+si no hay navegador (`python -m playwright install chromium`). Para omitirlos:
+`pytest -m "not browser"`. En CI corren en su propio job con `SCRAPER_REQUIRE_BROWSER=1`.
 
 Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.txt` y guarda
 `python -m pip freeze` en `requirements.lock.txt`.
@@ -54,6 +58,7 @@ Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.tx
 | `SCRAPER_BROWSER_CHANNEL` / `SCRAPER_BROWSER_PATH` | Usar Chrome/Edge instalado u otro ejecutable |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Proxy, con credenciales si hace falta (también para el navegador) |
 | `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` | Certificados de un proxy corporativo |
+| `SCRAPER_REQUIRE_BROWSER=1` | En los tests: fallar (en vez de saltarse) si no hay Chromium |
 | `SCRAPER_ACCEPT_LANGUAGE` | Idioma pedido a los sitios (por defecto `es-MX,es;q=0.9,en;q=0.8`; `--lang` tiene prioridad) |
 | `SCRAPER_ALLOW_PRIVATE=1` | Permitir localhost y redes internas (bloqueadas por defecto contra SSRF) |
 
