@@ -1,0 +1,36 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import scraper  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cache(tmp_path, monkeypatch):
+    """Cada test con su propia caché vacía."""
+    monkeypatch.setattr(scraper, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(scraper.DiskCache.__init__, "__defaults__", (tmp_path / "cache",))
+    scraper.DiskCache._pruned_dirs.clear()
+
+
+@pytest.fixture
+def no_browser(monkeypatch):
+    """Sustituye el navegador por un espía que registra las llamadas."""
+    calls = []
+
+    async def fake(self, url, *a, **k):
+        calls.append(url)
+        return scraper.FetchResult(url=url, method="browser", error="navegador simulado")
+
+    monkeypatch.setattr(scraper.Scraper, "fetch_browser", fake)
+    return calls
+
+
+def page(body: str, title: str = "Página") -> str:
+    return f"<html><head><title>{title}</title></head><body><main>{body}</main></body></html>"
+
+
+LONG = "<p>" + ("Contenido real de la página con suficiente texto visible. " * 20) + "</p>"

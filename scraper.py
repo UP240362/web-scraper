@@ -6,9 +6,9 @@ Tubería: Adquisición híbrida (HTTP rápido -> Playwright si hace falta JS)
          -> Formato (Markdown listo para un LLM, paginado).
 
 Modos:
-  - scrape: una URL a Markdown + metadatos + enlaces (HTML o PDF).
+  - scrape: una URL a Markdown + metadatos + enlaces (HTML, PDF, JSON o texto).
   - map:    lista URLs de un sitio (robots.txt, sitemap.xml, enlaces de la portada).
-  - crawl:  recorrido BFS con profundidad, límite, filtros y concurrencia.
+  - crawl:  recorrido BFS con profundidad, límite, filtros, concurrencia y tiempo máximo.
 
 Compatible con Windows, macOS y Linux. Requiere Python 3.10+.
 """
@@ -17,18 +17,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import gzip
+import email.utils
 import hashlib
+import html as html_lib
 import json
 import os
 import re
 import ssl
 import sys
 import time
+import unicodedata
+import zlib
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -46,20 +49,39 @@ DEFAULT_HEADERS = {
     "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
 }
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+MAX_BYTES = _env_int("SCRAPER_MAX_BYTES", 25 * 1024 * 1024)   # tope de descarga por respuesta
+PDF_MAX_PAGES = _env_int("SCRAPER_PDF_MAX_PAGES", 300)         # páginas de PDF a convertir
+MAX_RETRIES = 2                                                # reintentos ante 5xx/429/cortes
+MAX_RETRY_AFTER = 10.0                                         # segundos máximos de espera por 429
+TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+
 MIN_TEXT_CHARS = 200          # menos texto visible que esto => probablemente SPA
 SPA_MARKERS = (
     re.compile(r'<div[^>]+id=["\'](root|app|__next|__nuxt|svelte)["\'][^>]*>\s*</div>', re.I),
     re.compile(r"__NEXT_DATA__|__NUXT__|window\.__INITIAL_STATE__", re.I),
     re.compile(r"(enable|habilita|activa)\s+javascript", re.I),
 )
-BLOCK_MARKERS = re.compile(
+# Señales fuertes: la página ES un desafío anti-bots.
+STRONG_BLOCK_MARKERS = re.compile(
     r"<title>\s*(Client Challenge|Just a moment\.*|Attention Required|Access denied|Acceso denegado|"
-    r"Are you a robot\??|Verify you are human|Robot Check|Pardon Our Interruption)\s*</title>|"
-    r"cf-challenge|challenge-platform|g-recaptcha|h-captcha|px-captcha|_Incapsula_Resource|"
-    r"perimeterx|datadome",
+    r"Are you a robot\??|Verify you are human|Robot Check|Pardon Our Interruption)[^<]*</title>|"
+    r"cf-challenge|cf-chl-|cf_chl_opt",
     re.I,
 )
-TRACKING_PARAMS = re.compile(r"^(utm_\w+|fbclid|gclid|mc_cid|mc_eid|ref|ref_src|_hsenc|_hsmi|yclid)$", re.I)
+# Señales débiles: aparecen también en páginas normales (script de Cloudflare, formularios con captcha).
+WEAK_BLOCK_MARKERS = re.compile(
+    r"challenge-platform|g-recaptcha|h-captcha|px-captcha|_Incapsula_Resource|perimeterx|datadome",
+    re.I,
+)
+TRACKING_PARAMS = re.compile(r"^(utm_\w+|fbclid|gclid|mc_cid|mc_eid|ref_src|_hsenc|_hsmi|yclid)$", re.I)
 SKIP_EXTENSIONS = re.compile(
     r"\.(jpg|jpeg|png|gif|webp|svg|ico|bmp|mp4|mp3|wav|avi|mov|zip|rar|7z|gz|tar|exe|dmg|msi|"
     r"css|js|woff2?|ttf|eot|xml|json|rss|atom)$",
@@ -78,53 +100,94 @@ def _bare_host(netloc: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-def normalize_url(url: str, base: str | None = None) -> str | None:
-    """Normaliza una URL: absoluta, sin fragmento, sin parámetros de rastreo,
-    parámetros ordenados, host en minúsculas. Devuelve None si no es http(s)."""
+def _is_router_fragment(fragment: str) -> bool:
+    """Fragmentos tipo `#/precios` o `#!/precios` identifican vistas distintas en SPAs."""
+    return fragment.startswith(("/", "!"))
+
+
+def clean_url(url: str, base: str | None = None) -> str | None:
+    """URL absoluta lista para pedirse: sin parámetros de rastreo ni fragmentos de ancla,
+    host en minúsculas y sin puerto por defecto. Conserva la ruta, el orden de la query y los
+    `;params` tal como vienen. Devuelve None si no es http(s)."""
     url = (url or "").strip()
-    if not url or url.startswith(("mailto:", "javascript:", "tel:", "data:", "#")):
+    if not url or url.lower().startswith(("mailto:", "javascript:", "tel:", "data:")):
+        return None
+    if url.startswith("#") and not _is_router_fragment(url[1:]):
         return None
     if base:
         url = urljoin(base, url)
     p = urlparse(url)
     if p.scheme not in ("http", "https") or not p.netloc:
         return None
-    query = urlencode(sorted((k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
-                             if not TRACKING_PARAMS.match(k)))
-    path = p.path or "/"
-    if len(path) > 1 and path.endswith("/"):
-        path = path[:-1]
     netloc = p.netloc.lower()
     if netloc.endswith(":80") and p.scheme == "http":
         netloc = netloc[:-3]
     if netloc.endswith(":443") and p.scheme == "https":
         netloc = netloc[:-4]
-    return urlunparse((p.scheme, netloc, path, "", query, ""))
+    query = "&".join(part for part in p.query.split("&")
+                     if part and not TRACKING_PARAMS.match(unquote(part.split("=", 1)[0])))
+    fragment = p.fragment if _is_router_fragment(p.fragment) else ""
+    return urlunparse((p.scheme, netloc, p.path or "/", p.params, query, fragment))
+
+
+def normalize_url(url: str, base: str | None = None) -> str | None:
+    """Forma canónica para comparar URLs: como clean_url pero con la query ordenada y sin
+    barra final. Úsala para deduplicar, no para pedir la página."""
+    cleaned = clean_url(url, base)
+    if not cleaned:
+        return None
+    p = urlparse(cleaned)
+    query = urlencode(sorted(parse_qsl(p.query, keep_blank_values=True)))
+    path = p.path or "/"
+    if len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return urlunparse((p.scheme, p.netloc, path, p.params, query, p.fragment))
 
 
 def dedupe_key(url: str) -> str:
-    """Clave para no visitar dos veces la misma página (ignora http/https y www.)."""
-    p = urlparse(url)
-    return _bare_host(p.netloc) + (p.path or "/") + ("?" + p.query if p.query else "")
+    """Clave para no visitar dos veces la misma página (ignora http/https, www. y barra final)."""
+    p = urlparse(normalize_url(url) or url)
+    key = _bare_host(p.netloc) + (p.path or "/")
+    if p.params:
+        key += ";" + p.params
+    if p.query:
+        key += "?" + p.query
+    if p.fragment:
+        key += "#" + p.fragment
+    return key
 
 
 def same_site(url: str, base_url: str, include_subdomains: bool = False) -> bool:
+    """Mismo host (ignorando www.). Con include_subdomains también acepta subdominios del host base,
+    pero no el dominio padre ni dominios hermanos."""
     a, b = _bare_host(urlparse(url).netloc), _bare_host(urlparse(base_url).netloc)
-    return a == b or (include_subdomains and (a.endswith("." + b) or b.endswith("." + a)))
+    return a == b or (include_subdomains and a.endswith("." + b))
 
 
 def extract_links(html: str, base_url: str) -> tuple[list[str], list[str]]:
-    """Devuelve (enlaces_internos, enlaces_externos), normalizados y sin duplicados."""
+    """Devuelve (enlaces_internos, enlaces_externos), absolutos y sin duplicados."""
     soup = BeautifulSoup(html, "html.parser")
     base_tag = soup.find("base", href=True)
     base = urljoin(base_url, base_tag["href"]) if base_tag else base_url
-    internal, external = {}, {}
+    internal: dict[str, None] = {}
+    external: dict[str, None] = {}
+    seen: set[str] = set()
     for a in soup.find_all("a", href=True):
-        u = normalize_url(a["href"], base)
+        u = clean_url(a["href"], base)
         if not u:
             continue
-        (internal if same_site(u, base_url) else external).setdefault(u, None)
+        k = dedupe_key(u)
+        if k in seen:
+            continue
+        seen.add(k)
+        (internal if same_site(u, base_url) else external)[u] = None
     return list(internal), list(external)
+
+
+def _fold(text: str) -> str:
+    """Minúsculas y sin acentos, para comparar búsquedas."""
+    text = unicodedata.normalize("NFKD", text.lower())
+    return "".join(c for c in text if not unicodedata.combining(c))
 
 
 # --------------------------------------------------------------------------- #
@@ -132,6 +195,8 @@ def extract_links(html: str, base_url: str) -> tuple[list[str], list[str]]:
 # --------------------------------------------------------------------------- #
 
 class DiskCache:
+    _pruned_dirs: set[str] = set()   # limpieza de caducados como mucho una vez por proceso
+
     def __init__(self, ttl_seconds: int, directory: Path = CACHE_DIR):
         self.ttl = ttl_seconds
         self.dir = directory
@@ -160,6 +225,86 @@ class DiskCache:
             os.replace(tmp, self._path(key))
         except OSError:
             pass  # la caché nunca debe romper un scrape
+        self.prune()
+
+    def prune(self, max_age: float | None = None) -> int:
+        """Borra entradas más viejas que max(ttl, 1 día). Devuelve cuántas borró."""
+        if str(self.dir) in DiskCache._pruned_dirs:
+            return 0
+        DiskCache._pruned_dirs.add(str(self.dir))
+        max_age = max_age if max_age is not None else max(self.ttl, 86400)
+        removed, now = 0, time.time()
+        with contextlib.suppress(OSError):
+            for f in self.dir.iterdir():
+                if f.suffix in (".json", ".tmp"):
+                    with contextlib.suppress(OSError):
+                        if now - f.stat().st_mtime > max_age:
+                            f.unlink()
+                            removed += 1
+        return removed
+
+
+# --------------------------------------------------------------------------- #
+# Decodificación y clasificación de respuestas
+# --------------------------------------------------------------------------- #
+
+_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.I)
+_META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?\s*([\w.:-]+)", re.I)
+
+
+def decode_body(content: bytes, content_type: str = "") -> str:
+    """Decodifica HTML/texto: BOM > charset del header > <meta charset> > UTF-8 > detección."""
+    if content.startswith(b"\xef\xbb\xbf"):
+        return content[3:].decode("utf-8", errors="replace")
+    candidates = []
+    m = _HEADER_CHARSET.search(content_type or "")
+    if m:
+        candidates.append(m.group(1))
+    m = _META_CHARSET.search(content[:4096])
+    if m:
+        candidates.append(m.group(1).decode("ascii", "ignore"))
+    for enc in candidates:
+        try:
+            return content.decode(enc, errors="replace")
+        except LookupError:
+            continue
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        from charset_normalizer import from_bytes
+
+        best = from_bytes(content).best()
+        if best is not None:
+            return str(best)
+    except ImportError:
+        pass
+    return content.decode("cp1252", errors="replace")
+
+
+def classify(content_type: str, content: bytes) -> str:
+    """Devuelve 'pdf', 'html', 'json', 'text' o 'binary'."""
+    ct = (content_type or "").lower()
+    if "pdf" in ct or content[:5] == b"%PDF-":
+        return "pdf"
+    if "html" in ct:
+        return "html"
+    if "json" in ct:
+        return "json"
+    if ct.startswith("text/") or "xml" in ct:
+        return "text"
+    if not ct or "octet-stream" in ct:
+        head = content[:1024]
+        if b"\x00" in head:
+            return "binary"
+        stripped = head.lstrip().lower()
+        if stripped.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+            return "html"
+        if stripped.startswith((b"{", b"[")):
+            return "json"
+        return "text" if ct == "" else "binary"
+    return "binary"
 
 
 # --------------------------------------------------------------------------- #
@@ -169,6 +314,13 @@ class DiskCache:
 def _strip_noise(soup: BeautifulSoup) -> None:
     for tag in soup(["script", "style", "noscript", "svg", "iframe", "template", "canvas"]):
         tag.decompose()
+
+
+def _absolutize_links(soup: BeautifulSoup, base_url: str) -> None:
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href and not href.startswith(("#", "mailto:", "javascript:", "tel:", "data:")):
+            a["href"] = urljoin(base_url, href)
 
 
 def html_to_markdown(html: str, url: str, only_main_content: bool = True) -> str:
@@ -184,11 +336,12 @@ def html_to_markdown(html: str, url: str, only_main_content: bool = True) -> str
             favor_recall=True,
         )
         if extracted and len(extracted.strip()) >= MIN_TEXT_CHARS:
-            return _tidy(extracted)
+            return _tidy(_absolutize_md_links(extracted, url))
 
     # Respaldo: página completa sin scripts/estilos (y sin nav/footer si se pidió solo el principal)
     soup = BeautifulSoup(html, "html.parser")
     _strip_noise(soup)
+    _absolutize_links(soup, url)
     if only_main_content:
         for tag in soup(["nav", "footer", "header", "aside", "form"]):
             tag.decompose()
@@ -196,6 +349,19 @@ def html_to_markdown(html: str, url: str, only_main_content: bool = True) -> str
     else:
         root = soup.body or soup
     return _tidy(md(str(root), heading_style="ATX", strip=["img"]))
+
+
+_MD_LINK = re.compile(r"(\]\()([^)\s]+)")
+
+
+def _absolutize_md_links(text: str, base_url: str) -> str:
+    """Convierte `[x](/ruta)` en `[x](https://sitio/ruta)` (trafilatura deja href relativos)."""
+    def fix(m: re.Match) -> str:
+        href = m.group(2)
+        if href.startswith(("http://", "https://", "#", "mailto:", "tel:")):
+            return m.group(0)
+        return m.group(1) + urljoin(base_url, href)
+    return _MD_LINK.sub(fix, text)
 
 
 def _tidy(text: str) -> str:
@@ -218,9 +384,20 @@ def looks_like_spa(html: str) -> bool:
     return text_len < 1000 and any(m.search(html) for m in SPA_MARKERS)
 
 
-def looks_blocked(html: str) -> bool:
-    """True si la página es un muro anti-bots/captcha en lugar del contenido real."""
-    return bool(BLOCK_MARKERS.search(html)) and visible_text_len(html) < 1500
+def looks_blocked(html: str, status: int | None = None) -> bool:
+    """True si la página es un muro anti-bots/captcha en lugar del contenido real.
+
+    Las señales fuertes (título de desafío, cf-challenge) bastan con poco texto visible.
+    Las débiles (script de Cloudflare, reCAPTCHA en un formulario) solo cuentan si casi no hay
+    texto o si el servidor respondió 403/503."""
+    strong = STRONG_BLOCK_MARKERS.search(html) is not None
+    weak = WEAK_BLOCK_MARKERS.search(html) is not None
+    if not (strong or weak):
+        return False
+    text_len = visible_text_len(html)
+    if strong and text_len < 1500:
+        return True
+    return weak and (text_len < 300 or status in (403, 503))
 
 
 def extract_metadata(html: str, url: str) -> dict:
@@ -233,7 +410,7 @@ def extract_metadata(html: str, url: str) -> dict:
                 v = d.get(k)
                 if v:
                     meta[k] = v
-    except Exception:
+    except Exception:  # noqa: BLE001
         pass
 
     soup = BeautifulSoup(html, "html.parser")
@@ -262,7 +439,7 @@ def extract_metadata(html: str, url: str) -> dict:
     return meta
 
 
-def pdf_to_markdown(data: bytes) -> tuple[str, dict]:
+def pdf_to_markdown(data: bytes, max_pages: int = PDF_MAX_PAGES) -> tuple[str, dict]:
     # Se importan aquí para no exigirlos si nunca se usan PDFs. pymupdf4llm imprime avisos
     # por stdout al importarse y al convertir: los desviamos a stderr para no romper el JSON.
     with contextlib.redirect_stdout(sys.stderr):
@@ -271,11 +448,16 @@ def pdf_to_markdown(data: bytes) -> tuple[str, dict]:
 
     doc = pymupdf.open(stream=data, filetype="pdf")
     try:
+        total = doc.page_count
+        pages = list(range(min(total, max_pages))) if max_pages > 0 else None
         with contextlib.redirect_stdout(sys.stderr):
-            text = pymupdf4llm.to_markdown(doc, show_progress=False)
+            text = pymupdf4llm.to_markdown(doc, pages=pages, show_progress=False)
         info = {k: v for k, v in (doc.metadata or {}).items() if v}
-        meta = {"title": info.get("title", ""), "author": info.get("author", ""), "pages": doc.page_count}
-        return _tidy(text), {k: v for k, v in meta.items() if v}
+        meta = {"title": info.get("title", ""), "author": info.get("author", ""), "pages": total}
+        meta = {k: v for k, v in meta.items() if v}
+        if pages is not None and len(pages) < total:
+            meta["pages_converted"] = len(pages)
+        return _tidy(text), meta
     finally:
         doc.close()
 
@@ -308,11 +490,14 @@ class FetchResult:
     final_url: str = ""
     status: int | None = None
     content_type: str = ""
+    kind: str = "html"              # pdf | html | json | text | binary
     text: str | None = None
-    data: bytes | None = None
+    data: bytes | None = None       # cuerpo binario (PDF)
     error: str | None = None
+    no_browser: bool = False        # error que el navegador no arreglaría (DNS, SSL, tamaño)
     method: str = "http"
     screenshot: str | None = None
+    warning: str | None = None
 
 
 def _ssl_context() -> ssl.SSLContext | bool:
@@ -324,16 +509,35 @@ def _ssl_context() -> ssl.SSLContext | bool:
     return True
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    with contextlib.suppress(TypeError, ValueError):
+        dt = email.utils.parsedate_to_datetime(value)
+        return max(0.0, dt.timestamp() - time.time())
+    return None
+
+
+class _TooLarge(Exception):
+    pass
+
+
 class Scraper:
     """Mantiene un cliente HTTP y un navegador compartidos. Úsalo con `async with`."""
 
-    def __init__(self, timeout: float = 20.0, cache_ttl: int = 3600, headers: dict | None = None):
+    def __init__(self, timeout: float = 20.0, cache_ttl: int = 3600, headers: dict | None = None,
+                 max_bytes: int = MAX_BYTES):
         self.timeout = timeout
+        self.max_bytes = max_bytes
         self.cache = DiskCache(cache_ttl)
         self.headers = {**DEFAULT_HEADERS, **(headers or {})}
         self._client: httpx.AsyncClient | None = None
         self._pw = None
         self._browser = None
+        self._browser_error: str | None = None
         self._browser_lock = asyncio.Lock()
 
     async def __aenter__(self):
@@ -347,48 +551,114 @@ class Scraper:
         await self.close()
 
     async def close(self):
+        # Cada recurso por separado: un fallo al cerrar no debe tapar el resultado ya calculado.
         if self._client:
-            await self._client.aclose()
+            with contextlib.suppress(Exception):
+                await self._client.aclose()
             self._client = None
-        try:
-            if self._browser:
+        if self._browser:
+            with contextlib.suppress(Exception):
                 await self._browser.close()
-        finally:
             self._browser = None
-            if self._pw:
+        if self._pw:
+            with contextlib.suppress(Exception):
                 await self._pw.stop()
-                self._pw = None
+            self._pw = None
 
     # ---------- HTTP ----------
+    async def _read_capped(self, resp: httpx.Response) -> bytes:
+        cl = resp.headers.get("content-length", "")
+        if cl.isdigit() and int(cl) > self.max_bytes:
+            raise _TooLarge()
+        buf = bytearray()
+        async for chunk in resp.aiter_bytes():
+            buf += chunk
+            if len(buf) > self.max_bytes:
+                raise _TooLarge()
+        return bytes(buf)
+
     async def fetch_http(self, url: str) -> FetchResult:
-        r = FetchResult(url=url, method="http")
+        """GET con tope de tamaño y reintentos cortos ante 5xx, 429 y cortes de conexión."""
+        deadline = self.timeout * 2 + 15   # presupuesto total, incluidos los reintentos
         try:
-            resp = await self._client.get(url)
-        except httpx.TimeoutException:
-            r.error = "timeout"
+            return await asyncio.wait_for(self._fetch_http(url), timeout=deadline)
+        except asyncio.TimeoutError:
+            return FetchResult(url=url, error=f"timeout (más de {deadline:.0f} s en total)")
+
+    async def _fetch_http(self, url: str) -> FetchResult:
+        attempt = 0
+        while True:
+            r = FetchResult(url=url, method="http")
+            wait: float | None = None
+            try:
+                async with self._client.stream("GET", url) as resp:
+                    r.status, r.final_url = resp.status_code, str(resp.url)
+                    r.content_type = resp.headers.get("content-type", "").lower()
+                    if resp.status_code in TRANSIENT_STATUS and attempt < MAX_RETRIES:
+                        ra = _retry_after_seconds(resp.headers.get("retry-after"))
+                        wait = min(ra, MAX_RETRY_AFTER) if ra is not None else 1.0 * (attempt + 1)
+                    else:
+                        body = await self._read_capped(resp)
+            except _TooLarge:
+                r.error = f"Respuesta demasiado grande (más de {self.max_bytes // (1024 * 1024)} MB)"
+                r.no_browser = True
+                return r
+            except httpx.TimeoutException:
+                r.error = "timeout"
+                return r
+            except (httpx.ConnectError, httpx.UnsupportedProtocol, httpx.TooManyRedirects) as e:
+                # DNS inexistente, conexión rechazada, SSL inválido...: el navegador fallaría igual
+                r.error = f"{type(e).__name__}: {e}"
+                r.no_browser = True
+                return r
+            except (httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError) as e:
+                if attempt < MAX_RETRIES:
+                    attempt += 1
+                    await asyncio.sleep(1.0 * attempt)
+                    continue
+                r.error = f"{type(e).__name__}: {e}"
+                return r
+            except httpx.HTTPError as e:
+                r.error = f"{type(e).__name__}: {e}"
+                return r
+
+            if wait is not None:
+                attempt += 1
+                await asyncio.sleep(wait)
+                continue
+
+            r.kind = classify(r.content_type, body)
+            if r.kind == "pdf":
+                r.content_type = r.content_type or "application/pdf"
+                r.data = body
+            elif r.kind == "binary":
+                r.data = body
+            else:
+                r.text = decode_body(body, r.content_type)
+            if r.status >= 400:
+                r.error = f"HTTP {r.status}"
             return r
-        except httpx.HTTPError as e:
-            r.error = f"{type(e).__name__}: {e}"
-            return r
-        r.status, r.final_url = resp.status_code, str(resp.url)
-        r.content_type = resp.headers.get("content-type", "").lower()
-        if "pdf" in r.content_type or resp.content[:5] == b"%PDF-":
-            r.content_type = r.content_type or "application/pdf"
-            r.data = resp.content
-        else:
-            r.text = resp.text
-        if resp.status_code >= 400:
-            r.error = f"HTTP {resp.status_code}"
-        return r
 
     # ---------- Navegador ----------
     async def _get_browser(self):
         async with self._browser_lock:
-            if self._browser:
-                return self._browser
-            from playwright.async_api import async_playwright
+            if self._browser_error:
+                raise RuntimeError(self._browser_error)
+            if self._browser is not None:
+                if self._browser.is_connected():
+                    return self._browser
+                # Chromium se cerró o se cayó: relanzarlo
+                with contextlib.suppress(Exception):
+                    await self._browser.close()
+                self._browser = None
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError:
+                self._browser_error = "Playwright no está instalado (pip install playwright)."
+                raise RuntimeError(self._browser_error) from None
 
-            self._pw = await async_playwright().start()
+            if self._pw is None:
+                self._pw = await async_playwright().start()
             launch_kwargs: dict = {"headless": True}
             proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
             if proxy:
@@ -411,11 +681,17 @@ class Scraper:
                     self._browser = await self._pw.chromium.launch(**launch_kwargs, **extra)
                     return self._browser
                 except Exception as e:  # noqa: BLE001
-                    errors.append(f"{extra or 'chromium'}: {str(e).splitlines()[0]}")
-            raise RuntimeError(
-                "No se pudo abrir un navegador. Ejecuta `playwright install chromium` "
+                    errors.append(f"{extra or 'chromium'}: {str(e).splitlines()[0] if str(e) else type(e).__name__}")
+            # Fallo definitivo: liberamos Playwright y recordamos el error para no reintentar
+            # (en un crawl, cada página volvería a probar todos los navegadores).
+            with contextlib.suppress(Exception):
+                await self._pw.stop()
+            self._pw = None
+            self._browser_error = (
+                "No se pudo abrir un navegador. Ejecuta `python -m playwright install chromium` "
                 "o define SCRAPER_BROWSER_CHANNEL=chrome|msedge. Detalle: " + " | ".join(errors)
             )
+            raise RuntimeError(self._browser_error)
 
     async def fetch_browser(
         self,
@@ -423,8 +699,18 @@ class Scraper:
         wait_for: str | None = None,
         wait_ms: int = 0,
         screenshot_path: str | None = None,
-        timeout_ms: int = 30000,
+        timeout_ms: int | None = None,
     ) -> FetchResult:
+        timeout_ms = timeout_ms or int(self.timeout * 1000)
+        # goto + networkidle + wait_for + wait_ms + captura, con margen
+        deadline = (timeout_ms * (3 if wait_for else 2) + wait_ms) / 1000 + 15
+        try:
+            return await asyncio.wait_for(
+                self._fetch_browser(url, wait_for, wait_ms, screenshot_path, timeout_ms), timeout=deadline)
+        except asyncio.TimeoutError:
+            return FetchResult(url=url, method="browser", error=f"timeout del navegador (más de {deadline:.0f} s)")
+
+    async def _fetch_browser(self, url, wait_for, wait_ms, screenshot_path, timeout_ms) -> FetchResult:
         r = FetchResult(url=url, method="browser")
         context = page = None
         try:
@@ -433,11 +719,14 @@ class Scraper:
                 user_agent=USER_AGENT, locale="es-MX", viewport={"width": 1366, "height": 900},
                 extra_http_headers={"Accept-Language": self.headers["Accept-Language"]},
             )
-            # Bloquea recursos pesados que no aportan texto
-            await context.route(
-                re.compile(r".*\.(png|jpe?g|gif|webp|avif|mp4|webm|woff2?|ttf)(\?.*)?$", re.I),
-                lambda route: route.abort(),
-            )
+            if not screenshot_path:
+                # Bloquea recursos pesados que no aportan texto (salvo si se pidió captura)
+                async def _block(route):
+                    if route.request.resource_type in ("image", "media", "font"):
+                        await route.abort()
+                    else:
+                        await route.continue_()
+                await context.route("**/*", _block)
             page = await context.new_page()
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:  # networkidle con tope: muchas SPAs nunca quedan 100 % inactivas
@@ -445,12 +734,17 @@ class Scraper:
             except Exception:  # noqa: BLE001
                 pass
             if wait_for:
-                await page.wait_for_selector(wait_for, timeout=timeout_ms)
+                try:
+                    await page.wait_for_selector(wait_for, timeout=timeout_ms)
+                except Exception as e:  # noqa: BLE001 - se devuelve lo que sí cargó
+                    r.warning = (f"No apareció el selector {wait_for!r} en {timeout_ms} ms "
+                                 f"({type(e).__name__}); se devuelve lo que había cargado.")
             if wait_ms:
                 await page.wait_for_timeout(wait_ms)
             r.status = resp.status if resp else None
             r.final_url = page.url
             r.content_type = (resp.headers.get("content-type", "") if resp else "text/html").lower()
+            r.kind = "html"
             r.text = await page.content()
             if screenshot_path:
                 Path(screenshot_path).parent.mkdir(parents=True, exist_ok=True)
@@ -462,70 +756,108 @@ class Scraper:
             r.error = f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}"
         finally:
             if page:
-                await page.close()
+                with contextlib.suppress(Exception):
+                    await page.close()
             if context:
-                await context.close()
+                with contextlib.suppress(Exception):
+                    await context.close()
         return r
 
     # ---------- Scrape ----------
     async def scrape(
         self,
         url: str,
-        render_js: bool | None = None,   # None = automático
+        render_js: bool | None = None,   # None = automático, False = nunca navegador
         only_main_content: bool = True,
         wait_for: str | None = None,
         wait_ms: int = 0,
         screenshot_path: str | None = None,
         use_cache: bool = True,
     ) -> dict:
-        """Devuelve un dict con el documento completo (sin paginar)."""
-        norm = normalize_url(url)
-        if not norm:
+        """Devuelve un dict con el documento completo (sin paginar). Nunca lanza excepciones."""
+        try:
+            return await self._scrape(url, render_js, only_main_content, wait_for, wait_ms,
+                                      screenshot_path, use_cache)
+        except Exception as e:  # noqa: BLE001 - un fallo de conversión no debe tumbar un crawl
+            return {"success": False, "url": url, "error": f"{type(e).__name__}: {e}"}
+
+    async def _scrape(self, url, render_js, only_main_content, wait_for, wait_ms, screenshot_path, use_cache):
+        target = clean_url(url)
+        if not target:
             return {"success": False, "url": url, "error": "URL inválida (solo http/https)"}
-        key = json.dumps([norm, render_js, only_main_content, wait_for, wait_ms])
+        key = json.dumps([target, render_js, only_main_content, wait_for, wait_ms])
         if use_cache and not screenshot_path:
             cached = self.cache.get(key)
             if cached:
+                cached["url"] = url
                 cached["cached"] = True
                 return cached
 
+        warnings: list[str] = []
         res: FetchResult | None = None
         if render_js is not True:
-            res = await self.fetch_http(url)
-        need_browser = (
-            render_js is True
-            or res is None
-            or (res.error and res.status not in (404, 410))  # 403/429/timeout: el navegador a veces pasa
-            or (not res.error and res.text is not None and "html" in (res.content_type or "html")
-                and (looks_like_spa(res.text) or looks_blocked(res.text)))
-            or bool(wait_for or screenshot_path)
-        )
-        if need_browser and not (res and res.data):  # un PDF nunca necesita navegador
-            br = await self.fetch_browser(url, wait_for, wait_ms, screenshot_path)
-            if br.error and res is not None and res.error:
-                br.error = f"http: {res.error}; navegador: {br.error}"
-            if not br.error or res is None or res.text is None:
-                res = br
-            elif res is not None:
-                res.method = "http (navegador falló: " + br.error + ")"
+            res = await self.fetch_http(target)
 
-        out: dict = {"success": False, "url": url, "final_url": res.final_url or url,
+        if render_js is False:
+            need_browser = False
+            if wait_for or screenshot_path:
+                warnings.append("--wait-for y --screenshot necesitan navegador; se ignoraron por --no-js.")
+        else:
+            need_browser = (
+                render_js is True
+                or res is None
+                or (res.error is not None and res.status not in (404, 410) and not res.no_browser)
+                or (res.error is None and res.kind == "html" and res.text is not None
+                    and (looks_like_spa(res.text) or looks_blocked(res.text, res.status)))
+                or bool(wait_for or screenshot_path)
+            )
+        # PDF, JSON, texto o binario nunca necesitan navegador
+        if need_browser and not (res and res.error is None and res.kind != "html"):
+            br = await self.fetch_browser(target, wait_for, wait_ms, screenshot_path)
+            if res is None and br.error:
+                # --js con un PDF/JSON: Chromium no los muestra (p. ej. "Download is starting")
+                alt = await self.fetch_http(target)
+                if alt.error is None and alt.kind in ("pdf", "json", "text"):
+                    res, br = alt, None
+            if br is not None:
+                if br.error and res is not None and res.error:
+                    br.error = f"http: {res.error}; navegador: {br.error}"
+                if not br.error or res is None or res.text is None:
+                    res = br
+                else:
+                    res.method = "http (navegador falló: " + br.error + ")"
+                    if br.warning:
+                        warnings.append(br.warning)
+
+        if res.warning:
+            warnings.append(res.warning)
+        out: dict = {"success": False, "url": url, "final_url": res.final_url or target,
                      "status": res.status, "method": res.method, "content_type": res.content_type}
         if res.screenshot:
             out["screenshot"] = res.screenshot
 
-        if res.data is not None:  # PDF
+        if res.error:
+            out["error"] = res.error
+        elif res.kind == "pdf" and res.data is not None:
             try:
-                markdown, meta = pdf_to_markdown(res.data)
+                markdown, meta = await asyncio.to_thread(pdf_to_markdown, res.data)
                 out.update(success=True, markdown=markdown, metadata=meta, links=[], external_links=[])
             except Exception as e:  # noqa: BLE001
                 out["error"] = f"No se pudo leer el PDF: {e}"
-        elif res.text is not None and not res.error and looks_blocked(res.text):
+        elif res.kind == "binary":
+            out["error"] = f"Contenido binario no soportado ({res.content_type or 'sin content-type'})."
+        elif res.kind in ("json", "text") and res.text is not None:
+            text = res.text
+            if res.kind == "json":
+                with contextlib.suppress(ValueError):
+                    text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+            out.update(success=True, markdown=text.strip(), metadata={}, links=[], external_links=[])
+        elif res.text is not None and looks_blocked(res.text, res.status):
             out["error"] = ("El sitio devolvió un muro anti-bots/captcha en lugar del contenido. "
                             "Prueba más tarde, con --wait-ms, o usa otra fuente.")
             out["blocked"] = True
-        elif res.text is not None and not res.error:
-            base = res.final_url or url
+        elif res.text is not None:
+            base = res.final_url or target
             internal, external = extract_links(res.text, base)
             out.update(
                 success=True,
@@ -535,27 +867,32 @@ class Scraper:
                 external_links=external,
             )
         else:
-            out["error"] = res.error or "Respuesta vacía"
+            out["error"] = "Respuesta vacía"
 
+        if warnings:
+            out["warning"] = " ".join(warnings)
         if out["success"] and use_cache:
-            self.cache.set(key, {k: v for k, v in out.items() if k != "screenshot"})
+            self.cache.set(key, {k: v for k, v in out.items() if k not in ("screenshot", "warning")})
         return out
 
     # ---------- Map ----------
     async def _get_text(self, url: str) -> str | None:
+        """Descarga robots.txt/sitemaps con tope de tamaño; descomprime gzip si hace falta."""
         try:
-            resp = await self._client.get(url)
-        except httpx.HTTPError:
+            async with self._client.stream("GET", url) as resp:
+                if resp.status_code != 200:
+                    return None
+                data = await self._read_capped(resp)
+                encoding = resp.encoding
+        except (httpx.HTTPError, _TooLarge):
             return None
-        if resp.status_code != 200:
-            return None
-        data = resp.content
-        if url.endswith(".gz") or data[:2] == b"\x1f\x8b":
+        if data[:2] == b"\x1f\x8b":   # solo por bytes mágicos: httpx ya quita Content-Encoding: gzip
             try:
-                data = gzip.decompress(data)
-            except OSError:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                data = d.decompress(data, self.max_bytes)
+            except zlib.error:
                 return None
-        return data.decode(resp.encoding or "utf-8", errors="replace")
+        return data.decode(encoding or "utf-8", errors="replace")
 
     async def robots(self, base_url: str) -> tuple[RobotFileParser, list[str]]:
         p = urlparse(base_url)
@@ -575,14 +912,21 @@ class Scraper:
         include_subdomains: bool = False,
         use_sitemap: bool = True,
     ) -> dict:
-        base = normalize_url(url)
-        if not base:
+        target = clean_url(url)
+        if not target:
             return {"success": False, "url": url, "error": "URL inválida"}
+
+        # Primero la portada: si redirige a otro host (http->https, a .com.mx...), ese es el sitio real
+        page = await self.scrape(url, only_main_content=True)
+        base = target
+        final = page.get("final_url")
+        if page.get("success") and final and not same_site(final, target):
+            base = clean_url(final) or target
         p = urlparse(base)
         root = f"{p.scheme}://{p.netloc}"
+
         found: dict[str, str] = {}
         sources: dict[str, int] = {}
-
         keys: set[str] = set()
 
         def add(u: str | None, src: str):
@@ -591,11 +935,13 @@ class Scraper:
                 found[u] = src
                 sources[src] = sources.get(src, 0) + 1
 
+        # Con --search leemos más del sitemap: el filtro se aplica después
+        cap = 10_000 if search else limit * 3
         if use_sitemap:
             _, sitemaps = await self.robots(base)
             queue = deque(sitemaps or [f"{root}/sitemap.xml", f"{root}/sitemap_index.xml"])
             seen_maps: set[str] = set()
-            while queue and len(seen_maps) < 50 and len(found) < limit * 3:
+            while queue and len(seen_maps) < 50 and len(found) < cap:
                 sm = queue.popleft()
                 if sm in seen_maps:
                     continue
@@ -606,26 +952,35 @@ class Scraper:
                 locs = re.findall(r"<loc>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</loc>", xml, re.I | re.S)
                 is_index = re.search(r"<sitemapindex", xml, re.I) is not None
                 for loc in locs:
-                    loc = loc.strip().replace("&amp;", "&")
+                    loc = html_lib.unescape(loc.strip())
                     if is_index:
                         queue.append(loc)
                     else:
-                        add(normalize_url(loc), "sitemap")
+                        add(clean_url(loc), "sitemap")
+        from_sitemap = sources.get("sitemap", 0)
 
         # Siempre añade los enlaces de la propia página (cubre sitios sin sitemap)
-        page = await self.scrape(url, only_main_content=False)
-        for u in page.get("links", []):
+        for u in page.get("links", []) + page.get("external_links", []):
             add(u, "page_links")
         add(base, "page_links")
 
+        if not page.get("success") and from_sitemap == 0:
+            return {"success": False, "url": url, "error": f"No se pudo leer la portada: {page.get('error')}",
+                    "status": page.get("status"), "urls": [], "total_found": 0, "sources": sources}
+
         urls = list(found)
         if search:
-            terms = [t.lower() for t in search.split()]
-            scored = [(sum(t in u.lower() for t in terms), u) for u in urls]
+            terms = [_fold(t) for t in search.split()]
+            scored = [(sum(t in _fold(unquote(u)) for t in terms), u) for u in urls]
             urls = [u for s, u in sorted(scored, key=lambda x: -x[0]) if s > 0]
         total = len(urls)
-        return {"success": True, "url": url, "total_found": total, "sources": sources,
-                "urls": urls[:limit], "truncated": total > limit}
+        out = {"success": True, "url": url, "total_found": total, "sources": sources,
+               "urls": urls[:limit], "truncated": total > limit}
+        if base != target:
+            out["redirected_to"] = base
+        if not page.get("success"):
+            out["warning"] = f"No se pudo leer la portada ({page.get('error')}); solo se usó el sitemap."
+        return out
 
     # ---------- Crawl ----------
     async def crawl(
@@ -644,97 +999,182 @@ class Scraper:
         use_sitemap: bool = False,
         out_dir: str | None = None,
         page_chars: int = 2000,
+        max_time: float | None = None,
     ) -> dict:
-        start = normalize_url(url)
+        start = clean_url(url)
         if not start:
             return {"success": False, "url": url, "error": "URL inválida"}
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
         inc = [re.compile(x) for x in include or []]
         exc = [re.compile(x) for x in exclude or []]
-        rp = None
+        state = {"site": start, "rp": None}
         if respect_robots:
-            rp, _ = await self.robots(start)
+            state["rp"], _ = await self.robots(start)
+
+        def robots_ok(u: str) -> bool:
+            rp = state["rp"]
+            return rp is None or rp.can_fetch(USER_AGENT, u)
 
         def allowed(u: str) -> bool:
-            if not same_site(u, start, include_subdomains):
+            # Los filtros se evalúan sobre la URL normalizada (query ordenada, sin barra final)
+            norm = normalize_url(u) or u
+            if not same_site(u, state["site"], include_subdomains):
                 return False
-            path = urlparse(u).path
-            if SKIP_EXTENSIONS.search(path):
+            if SKIP_EXTENSIONS.search(urlparse(u).path):
                 return False
-            if inc and not any(r.search(u) for r in inc) and u != start:
+            if inc and not any(r.search(norm) for r in inc):
                 return False
-            if any(r.search(u) for r in exc):
+            if any(r.search(norm) for r in exc):
                 return False
-            if rp and not rp.can_fetch(USER_AGENT, u):
-                return False
-            return True
+            return robots_ok(u)
+
+        if not robots_ok(start):
+            return {"success": False, "url": url, "error": "robots.txt prohíbe rastrear la URL inicial "
+                    "(usa --ignore-robots solo si tienes permiso del sitio)."}
 
         seen: set[str] = {dedupe_key(start)}
         frontier: list[tuple[str, int]] = [(start, 0)]
-        if use_sitemap:
-            m = await self.map(url, limit=max_pages * 5)
+        if use_sitemap and max_depth >= 1:
+            m = await self.map(url, limit=max_pages * 5, include_subdomains=include_subdomains)
             for u in m.get("urls", []):
                 if dedupe_key(u) not in seen and allowed(u):
                     seen.add(dedupe_key(u))
                     frontier.append((u, 1))
         pages: list[dict] = []
-        skipped_robots = 0
+        processed: set[str] = set()      # claves de las URLs finales ya guardadas
+        skipped_robots = duplicates = 0
+        partial = False
         sem = asyncio.Semaphore(max(1, concurrency))
         out_path = Path(out_dir) if out_dir else None
+        jsonl = None
         if out_path:
             out_path.mkdir(parents=True, exist_ok=True)
+            jsonl = out_path / "index.jsonl"
+            with contextlib.suppress(OSError):
+                jsonl.write_text("", encoding="utf-8")
 
-        async def visit(u: str, depth: int) -> tuple[dict, list[str]]:
+        async def visit(u: str, depth: int) -> dict:
             async with sem:
                 res = await self.scrape(u, render_js=render_js, only_main_content=only_main_content)
-                if delay:
+                if delay and not res.get("cached"):
                     await asyncio.sleep(delay)
-            return {**res, "depth": depth}, res.get("links", [])
+            return {**res, "depth": depth}
+
+        def remaining() -> float | None:
+            return None if not max_time else max_time - (loop.time() - t0)
 
         while frontier and len(pages) < max_pages:
+            left = remaining()
+            if left is not None and left <= 0:
+                partial = True
+                break
             batch = frontier[: max_pages - len(pages)]
             frontier = frontier[len(batch):]
-            results = await asyncio.gather(*(visit(u, d) for u, d in batch))
+            tasks = [asyncio.create_task(visit(u, d)) for u, d in batch]
+            done, pending = await asyncio.wait(tasks, timeout=left)
+            if pending:
+                partial = True
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                # Lo no terminado vuelve a la cola para contarse como pendiente
+                frontier = [item for item, t in zip(batch, tasks) if t in pending] + frontier
+            results = []
+            for (u, d), t in zip(batch, tasks):
+                if t not in done:
+                    continue
+                try:
+                    results.append(t.result())
+                except Exception as e:  # noqa: BLE001
+                    results.append({"success": False, "url": u, "depth": d, "error": f"{type(e).__name__}: {e}"})
+
             next_level: list[tuple[str, int]] = []
-            for res, links in results:
+            for res in results:
+                final = res.get("final_url") or res["url"]
                 entry = {
                     "url": res["url"], "depth": res["depth"], "success": res.get("success", False),
                     "status": res.get("status"), "title": (res.get("metadata") or {}).get("title", ""),
                 }
-                if not res.get("success"):
-                    entry["error"] = res.get("error")
-                else:
+                if final != res["url"]:
+                    entry["final_url"] = final
+                is_start = res["depth"] == 0 and dedupe_key(res["url"]) == dedupe_key(start)
+
+                if res.get("success"):
+                    if is_start and not same_site(final, state["site"]):
+                        # La URL inicial redirigió a otro host: ese es el sitio a recorrer
+                        state["site"] = clean_url(final) or state["site"]
+                        if respect_robots:
+                            state["rp"], _ = await self.robots(state["site"])
+                    elif not is_start and (not same_site(final, state["site"], include_subdomains)
+                                           or not robots_ok(final)):
+                        entry.update(success=False, error=f"Redirigió fuera del alcance: {final}")
+                        res = {**res, "success": False, "links": [], "external_links": []}
+
+                if res.get("success"):
+                    fkey = dedupe_key(final)
+                    if fkey in processed:
+                        duplicates += 1
+                        continue        # otra URL ya redirigió a esta misma página
+                    processed.add(fkey)
+                    seen.add(fkey)
+                    canonical = (res.get("metadata") or {}).get("canonical")
+                    if canonical and same_site(canonical, state["site"], include_subdomains):
+                        seen.add(dedupe_key(canonical))
                     text = res.get("markdown", "")
                     entry["chars"] = len(text)
                     if out_path:
-                        slug = re.sub(r"[^a-zA-Z0-9]+", "-", urlparse(res["url"]).path).strip("-") or "index"
+                        slug = re.sub(r"[^a-zA-Z0-9]+", "-", urlparse(final).path).strip("-") or "index"
                         fname = f"{len(pages):03d}-{slug[:60]}.md"
-                        header = f"---\nurl: {res['url']}\ntitle: {json.dumps(entry['title'], ensure_ascii=False)}\n---\n\n"
-                        (out_path / fname).write_text(header + text, encoding="utf-8")
-                        entry["file"] = str((out_path / fname).resolve())
+                        header = (f"---\nurl: {final}\n"
+                                  f"title: {json.dumps(entry['title'], ensure_ascii=False)}\n---\n\n")
+                        try:
+                            (out_path / fname).write_text(header + text, encoding="utf-8")
+                            entry["file"] = str((out_path / fname).resolve())
+                        except OSError as e:
+                            entry["file_error"] = f"{type(e).__name__}: {e}"
                     if page_chars:
                         entry["markdown"] = paginate(text, 0, page_chars)["markdown"]
                         entry["truncated"] = len(text) > len(entry["markdown"])
+                elif "error" not in entry:
+                    entry["error"] = res.get("error")
                 pages.append(entry)
-                if res["depth"] < max_depth:
-                    for link in links:
-                        if dedupe_key(link) in seen:
+                if jsonl:
+                    with contextlib.suppress(OSError):
+                        with jsonl.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps({k: v for k, v in entry.items() if k != "markdown"},
+                                                ensure_ascii=False) + "\n")
+
+                if res.get("success") and res["depth"] < max_depth:
+                    for link in res.get("links", []) + res.get("external_links", []):
+                        k = dedupe_key(link)
+                        if k in seen:
                             continue
-                        seen.add(dedupe_key(link))
+                        seen.add(k)
                         if allowed(link):
                             next_level.append((link, res["depth"] + 1))
-                        elif rp and same_site(link, start, include_subdomains) and not rp.can_fetch(USER_AGENT, link):
+                        elif (state["rp"] and same_site(link, state["site"], include_subdomains)
+                              and not robots_ok(link)):
                             skipped_robots += 1
             frontier += next_level
 
+        ok = sum(1 for p in pages if p["success"])
         summary = {
-            "success": True, "url": url, "pages_crawled": len(pages),
-            "pages_failed": sum(1 for p in pages if not p["success"]),
-            "pending_urls": len(frontier), "skipped_by_robots": skipped_robots,
-            "pages": pages,
+            "success": ok > 0, "url": url, "pages_crawled": len(pages),
+            "pages_failed": len(pages) - ok, "pending_urls": len(frontier),
+            "skipped_by_robots": skipped_robots, "duplicates_skipped": duplicates,
+            "partial": partial, "elapsed_s": round(loop.time() - t0, 1),
         }
+        if state["site"] != start:
+            summary["redirected_to"] = state["site"]
+        if not ok:
+            first = pages[0].get("error") if pages else "no se visitó ninguna página"
+            summary["error"] = f"No se pudo leer ninguna página. Primera: {first}"
+        summary["pages"] = pages
         if out_path:
-            (out_path / "index.json").write_text(
-                json.dumps({k: v for k, v in summary.items()}, ensure_ascii=False, indent=2), encoding="utf-8")
+            with contextlib.suppress(OSError):
+                (out_path / "index.json").write_text(
+                    json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             summary["out_dir"] = str(out_path.resolve())
         return summary
 

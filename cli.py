@@ -3,7 +3,7 @@ Interfaz de línea de comandos para agentes. Siempre imprime JSON por stdout.
 
   python cli.py scrape URL [--offset N] [--max-chars N] [--js|--no-js] [--full] ...
   python cli.py map URL [--search "palabras"] [--limit N]
-  python cli.py crawl URL [--max-depth N] [--max-pages N] [--include REGEX] [--exclude REGEX] ...
+  python cli.py crawl URL [--max-depth N] [--max-pages N] [--include REGEX] [--exclude REGEX] [--max-time S] ...
 
 Atajo: `python cli.py URL` equivale a `python cli.py scrape URL`.
 Código de salida: 0 si success=true, 1 si hubo error (el JSON trae "error").
@@ -24,8 +24,19 @@ from scraper import Scraper, paginate  # noqa: E402
 COMMANDS = {"scrape", "map", "crawl"}
 
 
+class ArgumentError(Exception):
+    pass
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    """Los errores de argumentos también salen como JSON (el agente siempre recibe JSON)."""
+
+    def error(self, message):
+        raise ArgumentError(f"{self.prog}: {message}")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="cli.py", description="Scraper tipo Firecrawl: web a Markdown para LLMs.")
+    p = JsonArgumentParser(prog="cli.py", description="Scraper tipo Firecrawl: web a Markdown para LLMs.")
     sub = p.add_subparsers(dest="command", required=True)
 
     def common(sp):
@@ -67,11 +78,15 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--ignore-robots", action="store_true", help="No respetar robots.txt")
     c.add_argument("--subdomains", action="store_true", help="Incluir subdominios")
     c.add_argument("--full", action="store_true", help="Página completa, no solo el contenido principal")
-    c.add_argument("--js", action="store_true", help="Forzar navegador en todas las páginas")
+    cjs = c.add_mutually_exclusive_group()
+    cjs.add_argument("--js", action="store_true", help="Forzar navegador en todas las páginas")
+    cjs.add_argument("--no-js", action="store_true", help="Nunca usar navegador")
     c.add_argument("--use-sitemap", action="store_true", help="Sembrar la cola con las URLs del sitemap")
     c.add_argument("--out-dir", help="Carpeta donde guardar cada página como .md + index.json")
     c.add_argument("--page-chars", type=int, default=2000,
                    help="Caracteres de Markdown por página en el JSON (2000; 0 = ninguno)")
+    c.add_argument("--max-time", type=float, default=None,
+                   help="Tiempo máximo total en segundos; al agotarse devuelve lo rastreado (partial=true)")
     return p
 
 
@@ -111,8 +126,8 @@ async def run(args) -> dict:
             include=args.include, exclude=args.exclude, concurrency=args.concurrency,
             delay=args.delay, respect_robots=not args.ignore_robots,
             include_subdomains=args.subdomains, only_main_content=not args.full,
-            render_js=True if args.js else None, use_sitemap=args.use_sitemap,
-            out_dir=args.out_dir, page_chars=args.page_chars,
+            render_js=True if args.js else (False if args.no_js else None), use_sitemap=args.use_sitemap,
+            out_dir=args.out_dir, page_chars=args.page_chars, max_time=args.max_time,
         )
 
 
@@ -124,9 +139,15 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+    # Atajo: `cli.py URL` o `cli.py --js URL` equivalen a `cli.py scrape ...`
+    if argv and argv[0] not in ("-h", "--help") and not any(a in COMMANDS for a in argv) and (
+            not argv[0].startswith("-") or any(a.startswith(("http://", "https://")) for a in argv)):
         argv.insert(0, "scrape")
-    args = build_parser().parse_args(argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except ArgumentError as e:
+        print(json.dumps({"success": False, "error": str(e)}, ensure_ascii=False, indent=2))
+        return 1
     try:
         result = asyncio.run(run(args))
     except KeyboardInterrupt:
