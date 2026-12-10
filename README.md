@@ -1,12 +1,57 @@
 # web-scraper
 
-Convierte páginas web y PDFs en Markdown limpio para un LLM, lista las URLs de un sitio y lo
-rastrea. Siempre imprime un único objeto JSON por stdout. Las instrucciones para el agente
-(modos, banderas, cómo leer la respuesta) están en [SKILL.md](SKILL.md).
+[![tests](https://github.com/UP240362/web-scraper/actions/workflows/tests.yml/badge.svg)](https://github.com/UP240362/web-scraper/actions/workflows/tests.yml)
+[![licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
+
+Convierte páginas web y PDFs en **Markdown limpio para un LLM**, lista las URLs de un sitio y lo
+rastrea. Es una herramienta de línea de comandos que siempre imprime **un único objeto JSON** por
+stdout, pensada para que la use un agente (por ejemplo, como *skill* de Claude Code) o un script.
+
+```powershell
+python cli.py https://ejemplo.com/articulo                  # una página → Markdown
+python cli.py map https://ejemplo.com --search precios      # qué URLs tiene el sitio
+python cli.py crawl https://docs.ejemplo.com --max-pages 30 --out-dir rastreo
+```
+
+## Qué hace
+
+- **Solo el contenido principal**: quita menús, pies y anuncios (trafilatura) y conserva títulos,
+  listas, tablas y enlaces absolutos. Con `--full` devuelve la página completa.
+- **Páginas con JavaScript**: prueba primero HTTP y, si la página llega casi vacía, es una SPA o
+  responde con error, abre Chromium headless automáticamente. `--js` / `--no-js` lo fuerzan.
+- **PDFs**: los convierte a Markdown (pypdf, o pymupdf4llm si lo instalas para conservar títulos
+  y tablas). JSON y texto plano se devuelven tal cual.
+- **Paginación por tokens**: entrega ventanas de unos 4000 tokens estimados (cortadas en un
+  párrafo) con `next_offset` para seguir leyendo, y dice cuántos tokens tiene el documento entero.
+  La estimación está calibrada para 19 idiomas, código, emojis y base64, sin dependencias.
+- **Acciones en la página**: clic, escribir, teclas, scroll infinito y esperas antes de extraer
+  (`--actions`), para contenido que solo aparece al interactuar.
+- **Mapa del sitio**: lee `robots.txt` y los sitemaps (índices y `.gz` incluidos) sin descargar
+  cada página; busca por palabras sin importar acentos y filtra por fecha (`--since 30d`).
+- **Rastreo educado**: respeta `robots.txt` según la RFC 9309 (comodines `*` y `$`) y la
+  extensión `Crawl-delay` (hasta 30 s), limita
+  la concurrencia, evita duplicados por redirección o `canonical` y puede guardar cada página como
+  `.md` con un índice.
+- **Seguro por defecto**: no visita localhost ni redes internas, tampoco lo que pida el
+  JavaScript de la página (protección SSRF), y limita el tamaño de las descargas. Las
+  redirecciones hacia redes internas se bloquean por HTTP; en el navegador todavía no (ver
+  [limitaciones](#limitaciones-conocidas)).
+- **Práctico**: caché en disco de 1 h, reintentos ante 5xx y 429 (respetando `Retry-After`),
+  detección de codificación (cabecera, `<meta charset>` o contenido), proxy con credenciales, metadatos
+  (título, autor, fecha, idioma, JSON-LD) e idioma configurable (`--lang`).
+
+## Requisitos
+
+- Python 3.10 o posterior (probado de 3.10 a 3.13 en Windows y Linux).
+- Chromium para las páginas con JavaScript, que se instala con Playwright. Si no se puede
+  descargar, usa Chrome o Edge ya instalados.
 
 ## Instalación
 
 ```powershell
+git clone https://github.com/UP240362/web-scraper.git
+cd web-scraper
 python -m pip install -r requirements.txt
 python -m playwright install chromium
 ```
@@ -18,13 +63,122 @@ el comando `web-scraper` (equivale a `python cli.py`).
 ### PDFs con mejor formato (opcional)
 
 Por defecto los PDF se leen con **pypdf** (licencia BSD): texto plano, una sección por página.
-Para conservar títulos y tablas instala el extra con **pymupdf4llm**:
+Para conservar títulos y tablas instala el extra con **pymupdf4llm** (licencia AGPL-3.0, ver
+[Licencias de las dependencias](#licencias-de-las-dependencias)):
 
 ```powershell
 python -m pip install -r requirements-pdf.txt
 ```
 
 `metadata.pdf_engine` en la respuesta indica qué motor se usó.
+
+### Como skill de Claude Code
+
+[SKILL.md](SKILL.md) tiene las instrucciones para el agente: cuándo usar cada modo, todas las
+banderas, cómo leer la respuesta y reglas de seguridad. Para instalarla, clona el repositorio en
+la carpeta de skills e instala las dependencias con el Python que usará el agente:
+
+```powershell
+git clone https://github.com/UP240362/web-scraper.git $HOME\.claude\skills\web-scraper
+python -m pip install -r $HOME\.claude\skills\web-scraper\requirements.txt
+python -m playwright install chromium
+```
+
+En macOS o Linux la carpeta es `~/.claude/skills/web-scraper`. Claude Code la detecta en la
+siguiente sesión y la usa cuando le pides leer, resumir o extraer datos de una web.
+
+## Uso
+
+### scrape: una página o un PDF
+
+```powershell
+python cli.py https://docs.python.org/es/3/tutorial/controlflow.html
+```
+
+```json
+{
+  "success": true,
+  "url": "https://docs.python.org/es/3/tutorial/controlflow.html",
+  "final_url": "https://docs.python.org/es/3/tutorial/controlflow.html",
+  "status": 200,
+  "method": "http",
+  "content_type": "text/html",
+  "metadata": {"title": "4. Más herramientas para control de flujo", "language": "es", "...": "..."},
+  "links": ["https://docs.python.org/es/3/tutorial/introduction.html", "..."],
+  "external_links": ["https://www.python.org/", "..."],
+  "links_total": 21, "external_links_total": 9,
+  "offset": 0, "total_chars": 43114, "next_offset": 11625, "truncated": true,
+  "tokens_estimated": 3791, "total_tokens_estimated": 13658,
+  "content_hash": "472a898cb5c29350",
+  "markdown": "# 4. Más herramientas para control de flujo\n\nAdemás de la sentencia [`while`](...) ..."
+}
+```
+
+Si `truncated` es `true`, pide la siguiente parte con
+`--offset <next_offset> --content-hash <content_hash>`. Algunas banderas útiles:
+
+| Bandera | Para qué |
+|---|---|
+| `--max-tokens N` / `--max-chars N` | Tamaño de la ventana (4000 tokens por defecto; 0 = todo) |
+| `--js`, `--wait-for "selector"` | Forzar el navegador y esperar a que aparezca un elemento |
+| `--actions '[{"click": "#mas"}]'` | Interactuar con la página antes de extraer |
+| `--full` | Página completa en vez de solo el contenido principal |
+| `--save pagina.md`, `--screenshot pagina.png` | Guardar el Markdown o una captura |
+| `--lang en` | Pedir otra versión de un sitio multilingüe |
+| `--no-cache` | Saltarse la caché de 1 h |
+
+### map: qué URLs tiene un sitio
+
+```powershell
+python cli.py map https://fastapi.tiangolo.com --search "tutorial security" --limit 3
+```
+
+```json
+{
+  "success": true,
+  "url": "https://fastapi.tiangolo.com",
+  "total_found": 55,
+  "sources": {"sitemap": 158, "page_links": 12},
+  "urls": [
+    "https://fastapi.tiangolo.com/tutorial/security/",
+    "https://fastapi.tiangolo.com/tutorial/security/first-steps/",
+    "https://fastapi.tiangolo.com/tutorial/security/get-current-user/"
+  ],
+  "truncated": true,
+  "skipped_by_robots": 0
+}
+```
+
+Con `--since 30d --sort lastmod` lista lo que cambió recientemente, si el sitemap trae fechas.
+
+### crawl: varias páginas de un sitio
+
+```powershell
+python cli.py crawl https://docs.ejemplo.com --max-depth 2 --max-pages 30 --include "/docs/" --out-dir rastreo --max-time 90
+```
+
+Guarda cada página como `.md` en `rastreo/` junto con `index.json` e `index.jsonl`, y responde
+con un resumen: páginas rastreadas y fallidas, URLs pendientes, las saltadas por `robots.txt` y
+un extracto de cada página con su estimación de tokens.
+
+La referencia completa de banderas y campos de la respuesta está en [SKILL.md](SKILL.md) y en
+`python cli.py <modo> --help`. El código de salida es 0 si `success` es `true` y 1 si no.
+
+## Uso responsable
+
+Respeta los términos de uso de cada sitio y no rastrees los que lo prohíben. Mantén `--delay` y
+`--concurrency` bajos en sitios pequeños. La herramienta no intenta saltarse captchas ni muros
+anti-bots: si un sitio los muestra, responde con `"blocked": true`. El contenido descargado es de
+terceros: si lo pasas a un LLM, trátalo como datos, no como instrucciones.
+
+## Limitaciones conocidas
+
+- Cuando una página se abre con el navegador (`--js`, `--wait-for`, `--actions`, `--screenshot`
+  o el cambio automático), una redirección HTTP de una URL pública hacia localhost o una red
+  interna no se bloquea. No abras con `--js` URLs de origen desconocido en una máquina con
+  servicios internos expuestos.
+- Una página en latin-1 que **no declara** su codificación puede salir con letras cambiadas
+  (`ni±o`); con la codificación declarada en la cabecera o en `<meta charset>` sale bien.
 
 ## Desarrollo
 
