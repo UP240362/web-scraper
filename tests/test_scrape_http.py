@@ -110,14 +110,14 @@ async def test_crawl_survives_conversion_error(monkeypatch, no_browser):
     respx.get("https://s.test/a").respond(200, text=page(LONG + "<p>BOOM</p>"), headers=HTML)
     respx.get("https://s.test/b").respond(200, text=page(LONG + "<p>bien</p>"), headers=HTML)
     respx.get("https://s.test/robots.txt").respond(404)
-    real = scraper.html_to_markdown
+    real = scraper._markdown
 
-    def flaky(html, url, only_main_content=True):
+    def flaky(html, *a, **k):
         if "BOOM" in html:
             raise RecursionError("DOM demasiado anidado")
-        return real(html, url, only_main_content)
+        return real(html, *a, **k)
 
-    monkeypatch.setattr(scraper, "html_to_markdown", flaky)
+    monkeypatch.setattr(scraper, "_markdown", flaky)
     async with Scraper(cache_ttl=0) as s:
         r = await s.crawl("https://s.test/", delay=0)
     by_url = {p["url"]: p for p in r["pages"]}
@@ -146,6 +146,7 @@ async def test_crawl_subdomains(no_browser):
     respx.get("https://x.test/").respond(200, text=page(LONG + '<a href="https://docs.x.test/g">g</a>'), headers=HTML)
     respx.get("https://docs.x.test/g").respond(200, text=page(LONG), headers=HTML)
     respx.get("https://x.test/robots.txt").respond(404)
+    respx.get("https://docs.x.test/robots.txt").respond(404)
     async with Scraper(cache_ttl=0) as s:
         sin = await s.crawl("https://x.test/", delay=0)
         con = await s.crawl("https://x.test/", delay=0, include_subdomains=True)
@@ -212,3 +213,128 @@ async def test_browser_failure_is_remembered(monkeypatch):
     async with s:
         r = await s.fetch_browser("https://x.test/")
     assert "sin navegador" in r.error
+
+
+# ---------------------------------------------------------------- fase 3: robots y pool
+from scraper import RobotsRules, browser_proxy_settings, convert_html  # noqa: E402
+
+
+@respx.mock
+async def test_robots_wildcards_and_longest_match(no_browser):
+    respx.get("https://r.test/robots.txt").respond(
+        200, text="User-agent: *\nDisallow: /\nAllow: /publico\nDisallow: /*?sort=\n")
+    links = '<a href="/publico/a">a</a><a href="/publico/b?sort=1">b</a><a href="/privado">p</a>'
+    respx.get("https://r.test/publico").respond(200, text=page(LONG + links), headers=HTML)
+    respx.get("https://r.test/publico/a").respond(200, text=page(LONG), headers=HTML)
+    async with Scraper(cache_ttl=0) as s:
+        r = await s.crawl("https://r.test/publico", delay=0)
+    assert [p["url"] for p in r["pages"]] == ["https://r.test/publico", "https://r.test/publico/a"]
+    assert r["skipped_by_robots"] == 2
+
+
+@respx.mock
+async def test_robots_status_semantics():
+    respx.get("https://a.test/robots.txt").respond(404)
+    respx.get("https://b.test/robots.txt").respond(503)
+    respx.get("https://c.test/robots.txt").mock(side_effect=httpx.ConnectError("x"))
+    async with Scraper(cache_ttl=0) as s:
+        a, b, c = (await s.robots("https://a.test/x"), await s.robots("https://b.test/x"),
+                   await s.robots("https://c.test/x"))
+        again = await s.robots("https://a.test/otra")
+    assert a.status == "missing" and a.can_fetch("https://a.test/x")
+    assert b.status == "unreachable" and not b.can_fetch("https://b.test/x")
+    assert c.status == "unreachable"
+    assert again is a          # una sola descarga por host
+
+
+@respx.mock
+async def test_crawl_refuses_when_robots_unreachable(no_browser):
+    respx.get("https://caido.test/robots.txt").respond(500)
+    async with Scraper(cache_ttl=0) as s:
+        r = await s.crawl("https://caido.test/", delay=0)
+        ok = await s.crawl("https://caido.test/", delay=0, respect_robots=False, max_pages=0)
+    assert not r["success"] and "RFC 9309" in r["error"]
+    assert "RFC 9309" not in str(ok)
+
+
+@respx.mock
+async def test_subdomain_uses_its_own_robots(no_browser):
+    respx.get("https://x.test/robots.txt").respond(404)
+    respx.get("https://docs.x.test/robots.txt").respond(200, text="User-agent: *\nDisallow: /privado")
+    links = '<a href="https://docs.x.test/ok">ok</a><a href="https://docs.x.test/privado">no</a>'
+    respx.get("https://x.test/").respond(200, text=page(LONG + links), headers=HTML)
+    respx.get("https://docs.x.test/ok").respond(200, text=page(LONG), headers=HTML)
+    async with Scraper(cache_ttl=0) as s:
+        r = await s.crawl("https://x.test/", delay=0, include_subdomains=True)
+    assert r["pages_crawled"] == 2 and r["skipped_by_robots"] == 1
+
+
+@respx.mock
+async def test_crawl_delay_is_respected(monkeypatch, no_browser):
+    respx.get("https://lento.test/robots.txt").respond(200, text="User-agent: *\nCrawl-delay: 0.3\n")
+    links = "".join(f'<a href="/p{i}">p{i}</a>' for i in range(3))
+    respx.get("https://lento.test/").respond(200, text=page(LONG + links), headers=HTML)
+    for i in range(3):
+        respx.get(f"https://lento.test/p{i}").respond(200, text=page(LONG), headers=HTML)
+    async with Scraper(cache_ttl=0) as s:
+        r = await s.crawl("https://lento.test/", delay=0, concurrency=5)
+    assert r["pages_crawled"] == 4 and r["crawl_delay"] == 0.3
+    assert r["elapsed_s"] >= 0.8       # 4 peticiones separadas 0,3 s aunque haya 5 workers
+
+
+@respx.mock
+async def test_pool_does_not_wait_for_slowest(monkeypatch, no_browser):
+    """Con un pool, una página lenta no frena a las demás (antes el lote entero la esperaba)."""
+    respx.get("https://p.test/robots.txt").respond(404)
+    real = Scraper.scrape
+
+    async def scrape(self, url, **kw):
+        if url.endswith("/lenta"):
+            await scraper.asyncio.sleep(1.0)
+        elif url != "https://p.test/":
+            await scraper.asyncio.sleep(0.1)
+        return await real(self, url, **kw)
+
+    monkeypatch.setattr(Scraper, "scrape", scrape)
+    links = '<a href="/lenta">l</a>' + "".join(f'<a href="/r{i}">r</a>' for i in range(6))
+    respx.get("https://p.test/").respond(200, text=page(LONG + links), headers=HTML)
+    respx.get(url__regex=r"https://p\.test/(lenta|r\d)").respond(200, text=page(LONG), headers=HTML)
+    async with Scraper(cache_ttl=0) as s:
+        r = await s.crawl("https://p.test/", delay=0, concurrency=2, max_depth=1)
+    assert r["pages_crawled"] == 8
+    # 6 rápidas en 1 worker (~0,6 s) mientras el otro espera la lenta (1 s): ~1 s en total.
+    # Con lotes de 2 serían 4 lotes y el de la lenta tardaría 1 s más los otros 3 (~1,3 s).
+    assert r["elapsed_s"] < 1.25
+
+
+@respx.mock
+async def test_map_filters_robots(no_browser):
+    respx.get("https://m.test/").respond(
+        200, text=page(LONG + '<a href="/a">a</a><a href="/admin/x">x</a>'), headers=HTML)
+    respx.get("https://m.test/robots.txt").respond(200, text="User-agent: *\nDisallow: /admin\n")
+    respx.get(url__regex=r"https://m\.test/sitemap.*").respond(404)
+    async with Scraper(cache_ttl=0) as s:
+        r = await s.map("https://m.test/")
+        todo = await s.map("https://m.test/", respect_robots=False)
+    assert "https://m.test/admin/x" not in r["urls"] and r["skipped_by_robots"] == 1
+    assert "https://m.test/admin/x" in todo["urls"]
+
+
+def test_convert_html_single_pass_detects_spa():
+    assert convert_html('<html><body><div id="root"></div></body></html>', "https://x/", check_spa=True)["spa"]
+    full = convert_html(page(LONG + '<a href="/a">a</a>'), "https://x/", check_spa=True)
+    assert not full["spa"] and full["links"] == ["https://x/a"] and full["metadata"]["title"] == "Página"
+
+
+def test_browser_proxy_settings():
+    assert browser_proxy_settings({}) is None
+    p = browser_proxy_settings({"HTTPS_PROXY": "http://us%40r:p%3Ass@proxy.corp:8080", "NO_PROXY": "localhost"})
+    assert p == {"server": "http://proxy.corp:8080", "username": "us@r", "password": "p:ss", "bypass": "localhost"}
+    assert browser_proxy_settings({"http_proxy": "proxy.corp:3128"}) == {"server": "http://proxy.corp:3128"}
+
+
+def test_robots_rules_crawl_delay_cap():
+    from protego import Protego
+    r = RobotsRules("ok", Protego.parse("User-agent: *\nCrawl-delay: 9999\n"))
+    assert r.crawl_delay == scraper.MAX_CRAWL_DELAY
+    assert RobotsRules("missing").crawl_delay == 0

@@ -20,6 +20,7 @@ import contextlib
 import email.utils
 import hashlib
 import html as html_lib
+import importlib.util
 import json
 import os
 import re
@@ -29,15 +30,15 @@ import time
 import unicodedata
 import zlib
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
-from urllib.robotparser import RobotFileParser
 
 import httpx
 import trafilatura
 from bs4 import BeautifulSoup
 from markdownify import markdownify as md
+from protego import Protego
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -62,6 +63,14 @@ PDF_MAX_PAGES = _env_int("SCRAPER_PDF_MAX_PAGES", 300)         # páginas de PDF
 MAX_RETRIES = 2                                                # reintentos ante 5xx/429/cortes
 MAX_RETRY_AFTER = 10.0                                         # segundos máximos de espera por 429
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+
+# Nombre con el que se buscan reglas en robots.txt. No coincide con ningún bot conocido, así que
+# en la práctica aplican los grupos `User-agent: *`.
+ROBOTS_AGENT = "web-scraper-skill"
+MAX_CRAWL_DELAY = 30.0                                         # tope a Crawl-delay de robots.txt
+
+# lxml es mucho más rápido que html.parser; viene con trafilatura, pero por si acaso.
+HTML_PARSER = "lxml" if importlib.util.find_spec("lxml") else "html.parser"
 
 MIN_TEXT_CHARS = 200          # menos texto visible que esto => probablemente SPA
 SPA_MARKERS = (
@@ -164,9 +173,16 @@ def same_site(url: str, base_url: str, include_subdomains: bool = False) -> bool
     return a == b or (include_subdomains and a.endswith("." + b))
 
 
+def _soup(html: str) -> BeautifulSoup:
+    return BeautifulSoup(html, HTML_PARSER)
+
+
 def extract_links(html: str, base_url: str) -> tuple[list[str], list[str]]:
     """Devuelve (enlaces_internos, enlaces_externos), absolutos y sin duplicados."""
-    soup = BeautifulSoup(html, "html.parser")
+    return _links_from_soup(_soup(html), base_url)
+
+
+def _links_from_soup(soup: BeautifulSoup, base_url: str) -> tuple[list[str], list[str]]:
     base_tag = soup.find("base", href=True)
     base = urljoin(base_url, base_tag["href"]) if base_tag else base_url
     internal: dict[str, None] = {}
@@ -203,6 +219,15 @@ class DiskCache:
 
     def _path(self, key: str) -> Path:
         return self.dir / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+    def has(self, key: str) -> bool:
+        """True si hay una entrada vigente (sin leerla)."""
+        if self.ttl <= 0:
+            return False
+        try:
+            return time.time() - self._path(key).stat().st_mtime <= self.ttl
+        except OSError:
+            return False
 
     def get(self, key: str) -> dict | None:
         if self.ttl <= 0:
@@ -323,10 +348,26 @@ def _absolutize_links(soup: BeautifulSoup, base_url: str) -> None:
             a["href"] = urljoin(base_url, href)
 
 
+def _trafilatura_tree(html: str):
+    """Árbol lxml que comparten extract_metadata y extract (una sola lectura del HTML)."""
+    with contextlib.suppress(Exception):
+        from trafilatura.utils import load_html
+
+        return load_html(html)
+    return None
+
+
 def html_to_markdown(html: str, url: str, only_main_content: bool = True) -> str:
+    soup = _soup(html)
+    _strip_noise(soup)
+    return _markdown(html, soup, url, only_main_content)
+
+
+def _markdown(html, soup: BeautifulSoup, url: str, only_main_content: bool, tree=None) -> str:
+    """Contenido principal con trafilatura; si no basta, Markdown del soup (ya sin scripts)."""
     if only_main_content:
         extracted = trafilatura.extract(
-            html,
+            tree if tree is not None else html,
             url=url,
             output_format="markdown",
             include_links=True,
@@ -339,8 +380,6 @@ def html_to_markdown(html: str, url: str, only_main_content: bool = True) -> str
             return _tidy(_absolutize_md_links(extracted, url))
 
     # Respaldo: página completa sin scripts/estilos (y sin nav/footer si se pidió solo el principal)
-    soup = BeautifulSoup(html, "html.parser")
-    _strip_noise(soup)
     _absolutize_links(soup, url)
     if only_main_content:
         for tag in soup(["nav", "footer", "header", "aside", "form"]):
@@ -370,40 +409,106 @@ def _tidy(text: str) -> str:
     return text.strip()
 
 
-def visible_text_len(html: str) -> int:
-    soup = BeautifulSoup(html, "html.parser")
-    _strip_noise(soup)
+def _text_len(soup: BeautifulSoup) -> int:
+    """Caracteres de texto visible de un soup al que ya se le quitó el ruido."""
     return len(re.sub(r"\s+", " ", soup.get_text(" ")).strip())
 
 
-def looks_like_spa(html: str) -> bool:
-    """True si el HTML probablemente necesita JavaScript para mostrar su contenido."""
-    text_len = visible_text_len(html)
+def visible_text_len(html: str) -> int:
+    soup = _soup(html)
+    _strip_noise(soup)
+    return _text_len(soup)
+
+
+def _spa_from(html: str, text_len: int) -> bool:
     if text_len < MIN_TEXT_CHARS:
         return True
     return text_len < 1000 and any(m.search(html) for m in SPA_MARKERS)
 
 
-def looks_blocked(html: str, status: int | None = None) -> bool:
-    """True si la página es un muro anti-bots/captcha en lugar del contenido real.
-
-    Las señales fuertes (título de desafío, cf-challenge) bastan con poco texto visible.
+def _blocked_from(html: str, text_len: int | None, status: int | None) -> bool:
+    """Las señales fuertes (título de desafío, cf-challenge) bastan con poco texto visible.
     Las débiles (script de Cloudflare, reCAPTCHA en un formulario) solo cuentan si casi no hay
     texto o si el servidor respondió 403/503."""
     strong = STRONG_BLOCK_MARKERS.search(html) is not None
     weak = WEAK_BLOCK_MARKERS.search(html) is not None
     if not (strong or weak):
         return False
-    text_len = visible_text_len(html)
+    if text_len is None:
+        text_len = visible_text_len(html)
     if strong and text_len < 1500:
         return True
     return weak and (text_len < 300 or status in (403, 503))
 
 
+def looks_like_spa(html: str) -> bool:
+    """True si el HTML probablemente necesita JavaScript para mostrar su contenido."""
+    return _spa_from(html, visible_text_len(html))
+
+
+def looks_blocked(html: str, status: int | None = None) -> bool:
+    """True si la página es un muro anti-bots/captcha en lugar del contenido real."""
+    return _blocked_from(html, None, status)
+
+
+def page_signals(html: str, status: int | None = None) -> tuple[bool, bool]:
+    """(parece_spa, parece_bloqueada) con un solo parseo. Pensada para asyncio.to_thread."""
+    soup = _soup(html)
+    _strip_noise(soup)
+    n = _text_len(soup)
+    return _spa_from(html, n), _blocked_from(html, n, status)
+
+
+def convert_html(html: str, base_url: str, only_main_content: bool = True,
+                 status: int | None = None, check_spa: bool = False) -> dict:
+    """Todo el procesado de una página HTML con un solo parseo de BeautifulSoup y uno de
+    trafilatura: enlaces, metadatos, detección de bloqueo y Markdown. Es CPU puro: se ejecuta
+    en un hilo para no frenar las demás descargas del crawl.
+
+    Con check_spa=True, si la página parece una SPA devuelve {"spa": True} sin convertirla
+    (el llamador abrirá el navegador)."""
+    soup = _soup(html)
+    internal, external = _links_from_soup(soup, base_url)
+    json_ld = _json_ld(soup)                     # antes de quitar los <script>
+    _strip_noise(soup)
+    n = _text_len(soup)
+    blocked = _blocked_from(html, n, status)
+    if check_spa and _spa_from(html, n):
+        return {"spa": True, "blocked": blocked}
+    if blocked:
+        return {"spa": False, "blocked": True}
+    tree = _trafilatura_tree(html)
+    meta = _metadata_from_soup(soup, html, base_url, tree, json_ld)
+    return {
+        "spa": False,
+        "blocked": False,
+        "markdown": _markdown(html, soup, base_url, only_main_content, tree),
+        "metadata": meta,
+        "links": internal,
+        "external_links": external,
+    }
+
+
 def extract_metadata(html: str, url: str) -> dict:
+    return _metadata_from_soup(_soup(html), html, url)
+
+
+def _json_ld(soup: BeautifulSoup) -> list:
+    """JSON-LD (productos, artículos, recetas...): muy útil para extracción estructurada."""
+    out = []
+    for s in soup.find_all("script", type="application/ld+json"):
+        try:
+            out.append(json.loads(s.string or ""))
+        except ValueError:
+            continue
+    return out[:5]
+
+
+def _metadata_from_soup(soup: BeautifulSoup, html: str, url: str, tree=None,
+                        json_ld: list | None = None) -> dict:
     meta: dict = {}
     try:
-        m = trafilatura.extract_metadata(html, default_url=url)
+        m = trafilatura.extract_metadata(tree if tree is not None else html, default_url=url)
         if m:
             d = m.as_dict()
             for k in ("title", "author", "date", "description", "sitename", "hostname", "categories", "tags"):
@@ -413,7 +518,6 @@ def extract_metadata(html: str, url: str) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
-    soup = BeautifulSoup(html, "html.parser")
     if not meta.get("title") and soup.title and soup.title.string:
         meta["title"] = soup.title.string.strip()
     html_tag = soup.find("html")
@@ -427,15 +531,10 @@ def extract_metadata(html: str, url: str) -> dict:
     if canon:
         meta["canonical"] = urljoin(url, canon["href"])
 
-    # JSON-LD (productos, artículos, recetas...): muy útil para extracción estructurada
-    json_ld = []
-    for s in soup.find_all("script", type="application/ld+json"):
-        try:
-            json_ld.append(json.loads(s.string or ""))
-        except ValueError:
-            continue
+    if json_ld is None:
+        json_ld = _json_ld(soup)
     if json_ld:
-        meta["json_ld"] = json_ld[:5]
+        meta["json_ld"] = json_ld
     return meta
 
 
@@ -509,6 +608,30 @@ def _ssl_context() -> ssl.SSLContext | bool:
     return True
 
 
+def browser_proxy_settings(env: dict | None = None) -> dict | None:
+    """Proxy para Playwright a partir de HTTPS_PROXY/HTTP_PROXY (igual que httpx).
+
+    Playwright no acepta credenciales dentro de la URL (`http://user:pass@host:port`): hay que
+    pasarlas en `username`/`password`, si no el navegador falla con 407."""
+    env = os.environ if env is None else env
+    raw = next((env[k] for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+                if env.get(k)), None)
+    if not raw:
+        return None
+    p = urlparse(raw if "://" in raw else "http://" + raw)
+    if not p.hostname:
+        return None
+    server = f"{p.scheme}://{p.hostname}" + (f":{p.port}" if p.port else "")
+    proxy: dict = {"server": server}
+    if p.username:
+        proxy["username"] = unquote(p.username)
+        proxy["password"] = unquote(p.password or "")
+    no_proxy = env.get("NO_PROXY") or env.get("no_proxy")
+    if no_proxy:
+        proxy["bypass"] = no_proxy
+    return proxy
+
+
 def _retry_after_seconds(value: str | None) -> float | None:
     if not value:
         return None
@@ -525,6 +648,32 @@ class _TooLarge(Exception):
     pass
 
 
+@dataclass
+class RobotsRules:
+    """Reglas de robots.txt de un host según RFC 9309.
+
+    status: "ok" (hay robots.txt), "missing" (4xx: se puede rastrear todo) o
+    "unreachable" (5xx o sin conexión: hay que asumir que todo está prohibido)."""
+    status: str
+    parser: Protego | None = None
+    sitemaps: list[str] = field(default_factory=list)
+    detail: str = ""
+
+    def can_fetch(self, url: str) -> bool:
+        if self.status == "ok":
+            return self.parser.can_fetch(url, ROBOTS_AGENT)
+        return self.status != "unreachable"
+
+    @property
+    def crawl_delay(self) -> float:
+        if self.status != "ok":
+            return 0.0
+        with contextlib.suppress(TypeError, ValueError):
+            d = self.parser.crawl_delay(ROBOTS_AGENT)
+            return min(float(d), MAX_CRAWL_DELAY) if d else 0.0
+        return 0.0
+
+
 class Scraper:
     """Mantiene un cliente HTTP y un navegador compartidos. Úsalo con `async with`."""
 
@@ -539,6 +688,7 @@ class Scraper:
         self._browser = None
         self._browser_error: str | None = None
         self._browser_lock = asyncio.Lock()
+        self._robots_cache: dict[str, asyncio.Task] = {}   # origen -> tarea que carga su robots.txt
 
     async def __aenter__(self):
         self._client = httpx.AsyncClient(
@@ -660,12 +810,9 @@ class Scraper:
             if self._pw is None:
                 self._pw = await async_playwright().start()
             launch_kwargs: dict = {"headless": True}
-            proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+            proxy = browser_proxy_settings()
             if proxy:
-                launch_kwargs["proxy"] = {"server": proxy}
-                no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
-                if no_proxy:
-                    launch_kwargs["proxy"]["bypass"] = no_proxy
+                launch_kwargs["proxy"] = proxy
             exe = os.environ.get("SCRAPER_BROWSER_PATH")
             channel = os.environ.get("SCRAPER_BROWSER_CHANNEL")
             # Orden: ruta explícita > canal explícito > Chromium de Playwright > Chrome > Edge
@@ -764,6 +911,14 @@ class Scraper:
         return r
 
     # ---------- Scrape ----------
+    @staticmethod
+    def _cache_key(target, render_js, only_main_content, wait_for=None, wait_ms=0) -> str:
+        return json.dumps([target, render_js, only_main_content, wait_for, wait_ms])
+
+    def is_cached(self, url: str, render_js: bool | None = None, only_main_content: bool = True) -> bool:
+        target = clean_url(url)
+        return bool(target) and self.cache.has(self._cache_key(target, render_js, only_main_content))
+
     async def scrape(
         self,
         url: str,
@@ -785,7 +940,7 @@ class Scraper:
         target = clean_url(url)
         if not target:
             return {"success": False, "url": url, "error": "URL inválida (solo http/https)"}
-        key = json.dumps([target, render_js, only_main_content, wait_for, wait_ms])
+        key = self._cache_key(target, render_js, only_main_content, wait_for, wait_ms)
         if use_cache and not screenshot_path:
             cached = self.cache.get(key)
             if cached:
@@ -795,6 +950,8 @@ class Scraper:
 
         warnings: list[str] = []
         res: FetchResult | None = None
+        converted: dict | None = None
+        converted_for: FetchResult | None = None
         if render_js is not True:
             res = await self.fetch_http(target)
 
@@ -807,10 +964,14 @@ class Scraper:
                 render_js is True
                 or res is None
                 or (res.error is not None and res.status not in (404, 410) and not res.no_browser)
-                or (res.error is None and res.kind == "html" and res.text is not None
-                    and (looks_like_spa(res.text) or looks_blocked(res.text, res.status)))
                 or bool(wait_for or screenshot_path)
             )
+            if not need_browser and res.error is None and res.kind == "html" and res.text is not None:
+                # Una sola pasada: decide si hace falta navegador y, si no, ya trae la conversión
+                converted = await asyncio.to_thread(
+                    convert_html, res.text, res.final_url or target, only_main_content, res.status, True)
+                converted_for = res
+                need_browser = converted["spa"] or converted["blocked"]
         # PDF, JSON, texto o binario nunca necesitan navegador
         if need_browser and not (res and res.error is None and res.kind != "html"):
             br = await self.fetch_browser(target, wait_for, wait_ms, screenshot_path)
@@ -852,20 +1013,18 @@ class Scraper:
                 with contextlib.suppress(ValueError):
                     text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
             out.update(success=True, markdown=text.strip(), metadata={}, links=[], external_links=[])
-        elif res.text is not None and looks_blocked(res.text, res.status):
-            out["error"] = ("El sitio devolvió un muro anti-bots/captcha en lugar del contenido. "
-                            "Prueba más tarde, con --wait-ms, o usa otra fuente.")
-            out["blocked"] = True
         elif res.text is not None:
             base = res.final_url or target
-            internal, external = extract_links(res.text, base)
-            out.update(
-                success=True,
-                markdown=html_to_markdown(res.text, base, only_main_content),
-                metadata=extract_metadata(res.text, base),
-                links=internal,
-                external_links=external,
-            )
+            if converted is not None and converted_for is res and not converted["spa"]:
+                conv = converted
+            else:
+                conv = await asyncio.to_thread(convert_html, res.text, base, only_main_content, res.status)
+            if conv["blocked"]:
+                out["error"] = ("El sitio devolvió un muro anti-bots/captcha en lugar del contenido. "
+                                "Prueba más tarde, con --wait-ms, o usa otra fuente.")
+                out["blocked"] = True
+            else:
+                out.update(success=True, **{k: v for k, v in conv.items() if k not in ("spa", "blocked")})
         else:
             out["error"] = "Respuesta vacía"
 
@@ -876,33 +1035,50 @@ class Scraper:
         return out
 
     # ---------- Map ----------
-    async def _get_text(self, url: str) -> str | None:
-        """Descarga robots.txt/sitemaps con tope de tamaño; descomprime gzip si hace falta."""
+    async def _fetch_text(self, url: str) -> tuple[int | None, str | None]:
+        """(status, texto) de robots.txt/sitemaps con tope de tamaño; descomprime gzip si hace
+        falta. status=None significa que no hubo respuesta (DNS, conexión, timeout)."""
         try:
             async with self._client.stream("GET", url) as resp:
-                if resp.status_code != 200:
-                    return None
+                status = resp.status_code
+                if status != 200:
+                    return status, None
                 data = await self._read_capped(resp)
                 encoding = resp.encoding
-        except (httpx.HTTPError, _TooLarge):
-            return None
+        except _TooLarge:
+            return 200, None
+        except httpx.HTTPError:
+            return None, None
         if data[:2] == b"\x1f\x8b":   # solo por bytes mágicos: httpx ya quita Content-Encoding: gzip
             try:
                 d = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 data = d.decompress(data, self.max_bytes)
             except zlib.error:
-                return None
-        return data.decode(encoding or "utf-8", errors="replace")
+                return status, None
+        return status, data.decode(encoding or "utf-8", errors="replace")
 
-    async def robots(self, base_url: str) -> tuple[RobotFileParser, list[str]]:
-        p = urlparse(base_url)
-        robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
-        rp = RobotFileParser(robots_url)
-        txt = await self._get_text(robots_url)
-        rp.parse((txt or "").splitlines())
-        sitemaps = [ln.split(":", 1)[1].strip() for ln in (txt or "").splitlines()
-                    if ln.lower().startswith("sitemap:")]
-        return rp, sitemaps
+    async def _get_text(self, url: str) -> str | None:
+        return (await self._fetch_text(url))[1]
+
+    async def robots(self, url: str) -> RobotsRules:
+        """Reglas de robots.txt del host de `url`, descargadas una sola vez por host."""
+        p = urlparse(url)
+        origin = f"{p.scheme}://{p.netloc}"
+        task = self._robots_cache.get(origin)
+        if task is None:
+            task = asyncio.ensure_future(self._load_robots(origin))
+            self._robots_cache[origin] = task
+        return await asyncio.shield(task)
+
+    async def _load_robots(self, origin: str) -> RobotsRules:
+        status, txt = await self._fetch_text(f"{origin}/robots.txt")
+        if status == 200 and txt is not None:
+            parser = Protego.parse(txt)
+            return RobotsRules("ok", parser, list(parser.sitemaps))
+        if status is not None and 400 <= status < 500:
+            return RobotsRules("missing", detail=f"HTTP {status}")
+        # RFC 9309 §2.3.1.4: si robots.txt no responde (5xx, red), se asume todo prohibido
+        return RobotsRules("unreachable", detail=f"HTTP {status}" if status else "sin respuesta")
 
     async def map(
         self,
@@ -911,6 +1087,7 @@ class Scraper:
         limit: int = 500,
         include_subdomains: bool = False,
         use_sitemap: bool = True,
+        respect_robots: bool = True,
     ) -> dict:
         target = clean_url(url)
         if not target:
@@ -928,18 +1105,27 @@ class Scraper:
         found: dict[str, str] = {}
         sources: dict[str, int] = {}
         keys: set[str] = set()
+        rules = await self.robots(base) if (use_sitemap or respect_robots) else None
+        base_host = urlparse(base).netloc
+        skipped_robots = 0
 
         def add(u: str | None, src: str):
+            nonlocal skipped_robots
             if u and same_site(u, base, include_subdomains) and dedupe_key(u) not in keys:
                 keys.add(dedupe_key(u))
+                # map no descarga páginas: solo filtra con las reglas del host base, y solo si
+                # robots.txt existe (si no responde, se avisa en vez de vaciar la lista)
+                if (respect_robots and rules is not None and rules.status == "ok"
+                        and urlparse(u).netloc == base_host and not rules.can_fetch(u)):
+                    skipped_robots += 1
+                    return
                 found[u] = src
                 sources[src] = sources.get(src, 0) + 1
 
         # Con --search leemos más del sitemap: el filtro se aplica después
         cap = 10_000 if search else limit * 3
         if use_sitemap:
-            _, sitemaps = await self.robots(base)
-            queue = deque(sitemaps or [f"{root}/sitemap.xml", f"{root}/sitemap_index.xml"])
+            queue = deque(rules.sitemaps or [f"{root}/sitemap.xml", f"{root}/sitemap_index.xml"])
             seen_maps: set[str] = set()
             while queue and len(seen_maps) < 50 and len(found) < cap:
                 sm = queue.popleft()
@@ -975,11 +1161,17 @@ class Scraper:
             urls = [u for s, u in sorted(scored, key=lambda x: -x[0]) if s > 0]
         total = len(urls)
         out = {"success": True, "url": url, "total_found": total, "sources": sources,
-               "urls": urls[:limit], "truncated": total > limit}
+               "urls": urls[:limit], "truncated": total > limit, "skipped_by_robots": skipped_robots}
         if base != target:
             out["redirected_to"] = base
+        warnings = []
         if not page.get("success"):
-            out["warning"] = f"No se pudo leer la portada ({page.get('error')}); solo se usó el sitemap."
+            warnings.append(f"No se pudo leer la portada ({page.get('error')}); solo se usó el sitemap.")
+        if respect_robots and rules is not None and rules.status == "unreachable":
+            warnings.append(f"robots.txt no respondió ({rules.detail}): las URLs no se filtraron y "
+                            "crawl se negará a rastrear este sitio.")
+        if warnings:
+            out["warning"] = " ".join(warnings)
         return out
 
     # ---------- Crawl ----------
@@ -1008,15 +1200,15 @@ class Scraper:
         t0 = loop.time()
         inc = [re.compile(x) for x in include or []]
         exc = [re.compile(x) for x in exclude or []]
-        state = {"site": start, "rp": None}
-        if respect_robots:
-            state["rp"], _ = await self.robots(start)
+        state = {"site": start}
+        next_slot: dict[str, float] = {}       # host -> próximo instante permitido por Crawl-delay
+        crawl_delays: dict[str, float] = {}
 
-        def robots_ok(u: str) -> bool:
-            rp = state["rp"]
-            return rp is None or rp.can_fetch(USER_AGENT, u)
+        async def robots_ok(u: str) -> bool:
+            # Cada host (subdominios incluidos) usa su propio robots.txt, descargado una vez
+            return not respect_robots or (await self.robots(u)).can_fetch(u)
 
-        def allowed(u: str) -> bool:
+        def in_scope(u: str) -> bool:
             # Los filtros se evalúan sobre la URL normalizada (query ordenada, sin barra final)
             norm = normalize_url(u) or u
             if not same_site(u, state["site"], include_subdomains):
@@ -1025,27 +1217,33 @@ class Scraper:
                 return False
             if inc and not any(r.search(norm) for r in inc):
                 return False
-            if any(r.search(norm) for r in exc):
-                return False
-            return robots_ok(u)
+            return not any(r.search(norm) for r in exc)
 
-        if not robots_ok(start):
-            return {"success": False, "url": url, "error": "robots.txt prohíbe rastrear la URL inicial "
-                    "(usa --ignore-robots solo si tienes permiso del sitio)."}
+        if respect_robots:
+            rules = await self.robots(start)
+            if rules.status == "unreachable":
+                return {"success": False, "url": url, "error": (
+                    f"robots.txt de {urlparse(start).netloc} no respondió ({rules.detail}). Según RFC 9309 "
+                    "eso equivale a prohibir el rastreo: reintenta más tarde, usa scrape para páginas "
+                    "sueltas o --ignore-robots solo si tienes permiso del sitio.")}
+            if not rules.can_fetch(start):
+                return {"success": False, "url": url, "error": "robots.txt prohíbe rastrear la URL inicial "
+                        "(usa --ignore-robots solo si tienes permiso del sitio)."}
 
         seen: set[str] = {dedupe_key(start)}
-        frontier: list[tuple[str, int]] = [(start, 0)]
+        frontier: deque[tuple[str, int]] = deque([(start, 0)])
         if use_sitemap and max_depth >= 1:
-            m = await self.map(url, limit=max_pages * 5, include_subdomains=include_subdomains)
+            m = await self.map(url, limit=max_pages * 5, include_subdomains=include_subdomains,
+                               respect_robots=respect_robots)
             for u in m.get("urls", []):
-                if dedupe_key(u) not in seen and allowed(u):
-                    seen.add(dedupe_key(u))
+                k = dedupe_key(u)
+                if k not in seen and in_scope(u) and await robots_ok(u):
+                    seen.add(k)
                     frontier.append((u, 1))
         pages: list[dict] = []
         processed: set[str] = set()      # claves de las URLs finales ya guardadas
-        skipped_robots = duplicates = 0
-        partial = False
-        sem = asyncio.Semaphore(max(1, concurrency))
+        counters = {"skipped_robots": 0, "duplicates": 0}
+        timed_out = False
         out_path = Path(out_dir) if out_dir else None
         jsonl = None
         if out_path:
@@ -1054,109 +1252,130 @@ class Scraper:
             with contextlib.suppress(OSError):
                 jsonl.write_text("", encoding="utf-8")
 
+        async def wait_turn(u: str) -> None:
+            """Respeta Crawl-delay: reserva el siguiente hueco libre del host y espera hasta él."""
+            if not respect_robots:
+                return
+            d = (await self.robots(u)).crawl_delay
+            if not d:
+                return
+            host = urlparse(u).netloc
+            crawl_delays[host] = d
+            now = loop.time()
+            slot = max(now, next_slot.get(host, 0.0))
+            next_slot[host] = slot + d
+            if slot > now:
+                await asyncio.sleep(slot - now)
+
         async def visit(u: str, depth: int) -> dict:
-            async with sem:
-                res = await self.scrape(u, render_js=render_js, only_main_content=only_main_content)
-                if delay and not res.get("cached"):
-                    await asyncio.sleep(delay)
-            return {**res, "depth": depth}
+            if not self.is_cached(u, render_js, only_main_content):
+                await wait_turn(u)
+            res = await self.scrape(u, render_js=render_js, only_main_content=only_main_content)
+            if delay and not res.get("cached"):
+                await asyncio.sleep(delay)   # cortesía: el worker descansa antes de tomar otra URL
+            return {**res, "url": res.get("url", u), "depth": depth}
+
+        async def handle(res: dict) -> None:
+            final = res.get("final_url") or res["url"]
+            entry = {
+                "url": res["url"], "depth": res["depth"], "success": res.get("success", False),
+                "status": res.get("status"), "title": (res.get("metadata") or {}).get("title", ""),
+            }
+            if final != res["url"]:
+                entry["final_url"] = final
+            is_start = res["depth"] == 0 and dedupe_key(res["url"]) == dedupe_key(start)
+
+            if res.get("success"):
+                if is_start and not same_site(final, state["site"]):
+                    # La URL inicial redirigió a otro host: ese es el sitio a recorrer
+                    state["site"] = clean_url(final) or state["site"]
+                elif not is_start and (not same_site(final, state["site"], include_subdomains)
+                                       or not await robots_ok(final)):
+                    entry.update(success=False, error=f"Redirigió fuera del alcance: {final}")
+                    res = {**res, "success": False, "links": [], "external_links": []}
+
+            if res.get("success"):
+                fkey = dedupe_key(final)
+                if fkey in processed:
+                    counters["duplicates"] += 1
+                    return              # otra URL ya redirigió a esta misma página
+                processed.add(fkey)
+                seen.add(fkey)
+                canonical = (res.get("metadata") or {}).get("canonical")
+                if canonical and same_site(canonical, state["site"], include_subdomains):
+                    seen.add(dedupe_key(canonical))
+                text = res.get("markdown", "")
+                entry["chars"] = len(text)
+                if out_path:
+                    slug = re.sub(r"[^a-zA-Z0-9]+", "-", urlparse(final).path).strip("-") or "index"
+                    fname = f"{len(pages):03d}-{slug[:60]}.md"
+                    header = (f"---\nurl: {final}\n"
+                              f"title: {json.dumps(entry['title'], ensure_ascii=False)}\n---\n\n")
+                    try:
+                        (out_path / fname).write_text(header + text, encoding="utf-8")
+                        entry["file"] = str((out_path / fname).resolve())
+                    except OSError as e:
+                        entry["file_error"] = f"{type(e).__name__}: {e}"
+                if page_chars:
+                    entry["markdown"] = paginate(text, 0, page_chars)["markdown"]
+                    entry["truncated"] = len(text) > len(entry["markdown"])
+            elif "error" not in entry:
+                entry["error"] = res.get("error")
+            pages.append(entry)
+            if jsonl:
+                with contextlib.suppress(OSError):
+                    with jsonl.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({k: v for k, v in entry.items() if k != "markdown"},
+                                            ensure_ascii=False) + "\n")
+
+            if res.get("success") and res["depth"] < max_depth:
+                for link in res.get("links", []) + res.get("external_links", []):
+                    k = dedupe_key(link)
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    if not in_scope(link):
+                        continue
+                    if await robots_ok(link):
+                        frontier.append((link, res["depth"] + 1))
+                    else:
+                        counters["skipped_robots"] += 1
 
         def remaining() -> float | None:
             return None if not max_time else max_time - (loop.time() - t0)
 
-        while frontier and len(pages) < max_pages:
-            left = remaining()
-            if left is not None and left <= 0:
-                partial = True
-                break
-            batch = frontier[: max_pages - len(pages)]
-            frontier = frontier[len(batch):]
-            tasks = [asyncio.create_task(visit(u, d)) for u, d in batch]
-            done, pending = await asyncio.wait(tasks, timeout=left)
-            if pending:
-                partial = True
-                for t in pending:
+        # Pool de workers: en cuanto termina una página se lanza la siguiente (sin esperar a
+        # la más lenta de un lote). Como mucho `concurrency` descargas a la vez.
+        conc = max(1, concurrency)
+        in_flight: dict[asyncio.Task, tuple[str, int]] = {}
+        try:
+            while True:
+                left = remaining()
+                if left is not None and left <= 0:
+                    timed_out = True
+                    break
+                while frontier and len(in_flight) < conc and len(pages) + len(in_flight) < max_pages:
+                    u, d = frontier.popleft()
+                    in_flight[asyncio.create_task(visit(u, d))] = (u, d)
+                if not in_flight:
+                    break
+                done, _ = await asyncio.wait(in_flight, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                for t in [t for t in in_flight if t in done]:   # en orden de lanzamiento
+                    u, d = in_flight.pop(t)
+                    try:
+                        res = t.result()
+                    except Exception as e:  # noqa: BLE001
+                        res = {"success": False, "url": u, "depth": d, "error": f"{type(e).__name__}: {e}"}
+                    await handle(res)
+        finally:
+            if in_flight:
+                for t in in_flight:
                     t.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
+                await asyncio.gather(*in_flight, return_exceptions=True)
                 # Lo no terminado vuelve a la cola para contarse como pendiente
-                frontier = [item for item, t in zip(batch, tasks) if t in pending] + frontier
-            results = []
-            for (u, d), t in zip(batch, tasks):
-                if t not in done:
-                    continue
-                try:
-                    results.append(t.result())
-                except Exception as e:  # noqa: BLE001
-                    results.append({"success": False, "url": u, "depth": d, "error": f"{type(e).__name__}: {e}"})
-
-            next_level: list[tuple[str, int]] = []
-            for res in results:
-                final = res.get("final_url") or res["url"]
-                entry = {
-                    "url": res["url"], "depth": res["depth"], "success": res.get("success", False),
-                    "status": res.get("status"), "title": (res.get("metadata") or {}).get("title", ""),
-                }
-                if final != res["url"]:
-                    entry["final_url"] = final
-                is_start = res["depth"] == 0 and dedupe_key(res["url"]) == dedupe_key(start)
-
-                if res.get("success"):
-                    if is_start and not same_site(final, state["site"]):
-                        # La URL inicial redirigió a otro host: ese es el sitio a recorrer
-                        state["site"] = clean_url(final) or state["site"]
-                        if respect_robots:
-                            state["rp"], _ = await self.robots(state["site"])
-                    elif not is_start and (not same_site(final, state["site"], include_subdomains)
-                                           or not robots_ok(final)):
-                        entry.update(success=False, error=f"Redirigió fuera del alcance: {final}")
-                        res = {**res, "success": False, "links": [], "external_links": []}
-
-                if res.get("success"):
-                    fkey = dedupe_key(final)
-                    if fkey in processed:
-                        duplicates += 1
-                        continue        # otra URL ya redirigió a esta misma página
-                    processed.add(fkey)
-                    seen.add(fkey)
-                    canonical = (res.get("metadata") or {}).get("canonical")
-                    if canonical and same_site(canonical, state["site"], include_subdomains):
-                        seen.add(dedupe_key(canonical))
-                    text = res.get("markdown", "")
-                    entry["chars"] = len(text)
-                    if out_path:
-                        slug = re.sub(r"[^a-zA-Z0-9]+", "-", urlparse(final).path).strip("-") or "index"
-                        fname = f"{len(pages):03d}-{slug[:60]}.md"
-                        header = (f"---\nurl: {final}\n"
-                                  f"title: {json.dumps(entry['title'], ensure_ascii=False)}\n---\n\n")
-                        try:
-                            (out_path / fname).write_text(header + text, encoding="utf-8")
-                            entry["file"] = str((out_path / fname).resolve())
-                        except OSError as e:
-                            entry["file_error"] = f"{type(e).__name__}: {e}"
-                    if page_chars:
-                        entry["markdown"] = paginate(text, 0, page_chars)["markdown"]
-                        entry["truncated"] = len(text) > len(entry["markdown"])
-                elif "error" not in entry:
-                    entry["error"] = res.get("error")
-                pages.append(entry)
-                if jsonl:
-                    with contextlib.suppress(OSError):
-                        with jsonl.open("a", encoding="utf-8") as fh:
-                            fh.write(json.dumps({k: v for k, v in entry.items() if k != "markdown"},
-                                                ensure_ascii=False) + "\n")
-
-                if res.get("success") and res["depth"] < max_depth:
-                    for link in res.get("links", []) + res.get("external_links", []):
-                        k = dedupe_key(link)
-                        if k in seen:
-                            continue
-                        seen.add(k)
-                        if allowed(link):
-                            next_level.append((link, res["depth"] + 1))
-                        elif (state["rp"] and same_site(link, state["site"], include_subdomains)
-                              and not robots_ok(link)):
-                            skipped_robots += 1
-            frontier += next_level
+                frontier.extendleft(reversed(list(in_flight.values())))
+        partial = timed_out and bool(frontier)
+        skipped_robots, duplicates = counters["skipped_robots"], counters["duplicates"]
 
         ok = sum(1 for p in pages if p["success"])
         summary = {
@@ -1165,6 +1384,8 @@ class Scraper:
             "skipped_by_robots": skipped_robots, "duplicates_skipped": duplicates,
             "partial": partial, "elapsed_s": round(loop.time() - t0, 1),
         }
+        if crawl_delays:
+            summary["crawl_delay"] = max(crawl_delays.values())
         if state["site"] != start:
             summary["redirected_to"] = state["site"]
         if not ok:

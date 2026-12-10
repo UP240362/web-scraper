@@ -25,6 +25,9 @@ Si `playwright install` no puede descargar Chromium, el script intenta usar Chro
 instalados. También puedes fijarlo con `SCRAPER_BROWSER_CHANNEL=chrome` o `msedge`, o con
 `SCRAPER_BROWSER_PATH=<ruta al ejecutable>`.
 
+Detrás de un proxy corporativo, define `HTTPS_PROXY` (o `HTTP_PROXY`), con credenciales si hace
+falta: `http://usuario:clave@proxy:8080`. Lo usan tanto las peticiones HTTP como el navegador.
+
 ## Qué modo usar
 
 | Necesitas | Modo |
@@ -112,7 +115,9 @@ fuente) y `truncated`. Con `--search`, las URLs se ordenan por cuántas palabras
 descartan las que no contienen ninguna; la búsqueda ignora mayúsculas y acentos (`cancion`
 encuentra `/canción`). Si la portada redirige a otro dominio, se mapea ese y se indica en
 `redirected_to`. Devuelve `success: false` si no pudo leer ni la portada ni un sitemap.
-Otras banderas: `--subdomains` (subdominios del host inicial) y `--no-sitemap`.
+Quita las URLs que `robots.txt` prohíbe y las cuenta en `skipped_by_robots` (con
+`--ignore-robots` las deja). Otras banderas: `--subdomains` (subdominios del host inicial) y
+`--no-sitemap`.
 
 ## crawl
 
@@ -126,17 +131,24 @@ python cli.py crawl https://docs.ejemplo.com --max-depth 2 --max-pages 30 \
 | `--max-depth` | 2 | Saltos desde la URL inicial |
 | `--max-pages` | 20 | Tope de páginas |
 | `--include REGEX` / `--exclude REGEX` | — | Filtros sobre la URL normalizada: query ordenada, sin barra final ni parámetros `utm_*` (repetibles) |
-| `--concurrency` | 3 | Peticiones simultáneas |
-| `--delay` | 0.5 | Pausa en segundos tras cada página, por cortesía |
+| `--concurrency` | 3 | Descargas simultáneas (en cuanto termina una, empieza otra) |
+| `--delay` | 0.5 | Pausa en segundos tras cada página descargada, por cortesía (no aplica a la caché) |
 | `--use-sitemap` | no | Sembrar la cola con el sitemap |
 | `--out-dir` | — | Guarda cada página como `.md` más un `index.json` |
 | `--page-chars` | 2000 | Caracteres de Markdown por página dentro del JSON |
 | `--max-time S` | — | Tiempo máximo total; al agotarse devuelve lo rastreado con `partial: true` |
 | `--ignore-robots`, `--subdomains`, `--full`, `--js`, `--no-js` | — | Igual que en los otros modos |
 
-Respeta `robots.txt` por defecto. Responde con `pages_crawled`, `pages_failed`, `pending_urls`
+Respeta `robots.txt` por defecto, según RFC 9309: admite comodines (`*`, `$`), gana la regla más
+específica, cada subdominio usa su propio `robots.txt` y se respeta `Crawl-delay` por host (tope
+de 30 s). Si `robots.txt` da 404 se rastrea todo; si da 5xx o no responde, el crawl se niega
+(la RFC lo trata como prohibición total): reintenta más tarde o usa `scrape` para páginas
+sueltas.
+
+Responde con `pages_crawled`, `pages_failed`, `pending_urls`
 (lo que quedó sin visitar por el límite o el tiempo), `skipped_by_robots`, `duplicates_skipped`
-(URLs que redirigían a una página ya guardada), `partial`, `elapsed_s` y `pages` (cada una con
+(URLs que redirigían a una página ya guardada), `partial`, `elapsed_s`, `crawl_delay` (si el
+sitio lo pide) y `pages` (cada una con
 `url`, `final_url` si redirigió, `depth`, `title`, `chars`, `markdown` recortado y `file` si usaste
 `--out-dir`). `success` es false si no se pudo leer ninguna página. Con `--out-dir` se escribe
 `index.jsonl` página a página (sirve aunque el proceso se corte) y `index.json` al final.

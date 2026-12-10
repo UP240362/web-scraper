@@ -66,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--limit", type=int, default=500, help="Máximo de URLs (500)")
     m.add_argument("--subdomains", action="store_true", help="Incluir subdominios")
     m.add_argument("--no-sitemap", action="store_true", help="No leer robots.txt/sitemap.xml")
+    m.add_argument("--ignore-robots", action="store_true", help="No quitar las URLs que robots.txt prohíbe")
 
     c = sub.add_parser("crawl", help="Recorre un sitio (BFS) y convierte cada página a Markdown")
     common(c)
@@ -120,7 +121,8 @@ async def run(args) -> dict:
             return res
         if args.command == "map":
             return await s.map(args.url, search=args.search, limit=args.limit,
-                               include_subdomains=args.subdomains, use_sitemap=not args.no_sitemap)
+                               include_subdomains=args.subdomains, use_sitemap=not args.no_sitemap,
+                               respect_robots=not args.ignore_robots)
         return await s.crawl(
             args.url, max_depth=args.max_depth, max_pages=args.max_pages,
             include=args.include, exclude=args.exclude, concurrency=args.concurrency,
