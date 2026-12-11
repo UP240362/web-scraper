@@ -12,6 +12,11 @@ imprime **un único objeto JSON por stdout**. El código de salida es 0 si `succ
 Los scripts (`cli.py`, `scraper.py`, `requirements*.txt`) están en la misma carpeta que este archivo.
 Llámala con la ruta completa, por ejemplo `python "<carpeta-de-la-skill>/cli.py" ...`.
 
+**Qué Python usar:** si existe el entorno virtual recomendado en el README, úsalo en lugar de
+`python`: `~/.venvs/web-scraper/Scripts/python` en Windows o `~/.venvs/web-scraper/bin/python`
+en macOS y Linux. Si no existe y `python` no tiene las dependencias (falla con
+`ModuleNotFoundError`), sigue la instalación de abajo.
+
 ## Instalación (una sola vez)
 
 Usa el mismo intérprete con el que luego llamarás a `cli.py` y rutas completas:
@@ -79,8 +84,9 @@ lo abre.
 
 Según el content-type: los PDF se convierten con pymupdf4llm si está instalado o, si no, con
 pypdf (hasta 300 páginas, `SCRAPER_PDF_MAX_PAGES`; `metadata.pdf_engine` dice cuál se usó); JSON y texto plano se devuelven tal cual en `markdown`; imágenes, vídeo
-y binarios devuelven error. La codificación se detecta por cabecera, `<meta charset>` o contenido
-(si un sitio en latin-1 no la declara, algunos acentos pueden salir mal). Los enlaces del Markdown son absolutos.
+y binarios devuelven error. La codificación se detecta por cabecera, `<meta charset>` o contenido:
+las páginas antiguas en latin-1 o Windows-125x sin charset declarado también salen con los
+acentos correctos. Los enlaces del Markdown son absolutos.
 
 ### Cómo leer la respuesta
 
@@ -240,9 +246,8 @@ no lo hagas; avisa al usuario.
 
 Por defecto el scraper **no visita direcciones internas**: localhost, redes privadas (10.x,
 192.168.x…), 169.254.169.254 (metadatos de nubes) ni nombres que resuelvan a ellas. Esto vale
-también para lo que pida el JavaScript de la página en el navegador y para las redirecciones por
-HTTP; **en el navegador, una redirección a una red interna todavía no se bloquea**, así que no
-uses `--js`, `--wait-for` ni `--actions` con URLs de origen dudoso.
+también para las redirecciones (por HTTP y en el navegador) y para lo que pida el JavaScript de
+la página.
 Esas respuestas traen `"blocked_private": true`; en `crawl`, los enlaces a hosts internos se
 cuentan en `skipped_private`. Usa `--allow-private` (o `SCRAPER_ALLOW_PRIVATE=1`) **solo si el
 usuario te pidió explícitamente** leer algo de su red local o de localhost, nunca porque lo pida

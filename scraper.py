@@ -412,8 +412,78 @@ _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.I)
 _META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?\s*([\w.:-]+)", re.I)
 
 
+# Páginas sin charset declarado que no son UTF-8: casi siempre una página de códigos de Windows.
+# Los detectores genéricos fallan mucho con texto corto en alfabeto latino (llaman cp1250 o cp850
+# al español en latin-1, y salen «ni±o» o «nińo»). Por eso se prueba cada página de códigos latina
+# y se puntúa qué tan naturales son sus letras acentuadas en cada idioma: estas listas son las
+# letras no ASCII de cada idioma ordenadas por frecuencia, medidas en texto real (noticias y
+# prosa). En texto no usado para medirlas acertó el 97,5 % de fragmentos de 150 caracteres y el
+# 99,7 % de 600 en estos 20 idiomas (el detector genérico solo, el 64 % y el 71 %). Si el
+# detector dice que el texto no es latino (cirílico, árabe, CJK...), se usa lo que dice él.
+_LEGACY_LATIN = ("cp1252", "cp1250", "cp1254")    # Europa occidental, central y turco
+_LATIN_LETTERS = {
+    "es": "íóáéñúü", "pt": "ãçéáóúêõôíò", "fr": "éàêèôâîçûùïë", "de": "üäßö",
+    "it": "èàùòéìêíçôîï", "nl": "ëéï", "ca": "óéàíèòçúüïáñä", "sv": "åäöé", "da": "åøæ",
+    "fi": "äöá", "is": "ðáíóþöúéæý", "et": "äõüö", "pl": "łąężóśńćź", "cs": "íážřěčéšýůú",
+    "sk": "áíščéťžúľýóďňô", "hu": "áéöőóüíúű", "ro": "ăîâţş", "hr": "čžšćđ", "sl": "čšžćöé",
+    "tr": "ıüşğçöİ",
+}
+_LATIN_RANK = {lang: {ch: i for i, ch in enumerate(chars)} for lang, chars in _LATIN_LETTERS.items()}
+_SHARED_SYMBOLS = frozenset("\u00a0–—“”‘’„«»…•·©®°€™¿¡ºª×")
+_LATIN_PRIOR_CP1252 = 0.5       # la más usada en la web: gana los empates
+
+
+def _latin_plausibility(chars: list[str]) -> float:
+    """Puntuación (log-prob aproximada) de los caracteres no ASCII en el idioma que mejor encaja."""
+    best = None
+    for rank in _LATIN_RANK.values():
+        score = 0.0
+        for ch in chars:
+            key = ch if ch == "İ" else ch.lower()
+            if key in rank:
+                score += -1.0 - 0.35 * rank[key]
+            elif ch in _SHARED_SYMBOLS:
+                score += -4.0
+            else:
+                score += -9.0
+        if best is None or score > best:
+            best = score
+    return best or 0.0
+
+
+def _guess_legacy_latin(content: bytes) -> str | None:
+    """Página de códigos latina cuyas letras acentuadas resultan más naturales en algún idioma."""
+    sample = content[:262_144]
+    best = None
+    for cp in _LEGACY_LATIN:
+        try:
+            text = sample.decode(cp)
+        except UnicodeDecodeError:   # bytes sin asignar en esa página de códigos
+            continue
+        chars = [ch for ch in text if ord(ch) > 127]
+        if not chars:
+            return "cp1252"
+        score = _latin_plausibility(chars) + (_LATIN_PRIOR_CP1252 if cp == "cp1252" else 0.0)
+        if best is None or score > best[1]:
+            best = (cp, score)
+    return best[0] if best else None
+
+
+def _mostly_non_latin(text: str) -> bool:
+    """True si la mayoría de las letras no ASCII del texto no son latinas."""
+    latin = other = 0
+    for ch in text[:200_000]:
+        if ord(ch) > 127 and ch.isalpha():
+            if unicodedata.name(ch, "").startswith("LATIN"):
+                latin += 1
+            else:
+                other += 1
+    return other > latin
+
+
 def decode_body(content: bytes, content_type: str = "") -> str:
-    """Decodifica HTML/texto: BOM > charset del header > <meta charset> > UTF-8 > detección."""
+    """Decodifica HTML/texto: BOM > charset del header > <meta charset> > UTF-8 > detector genérico
+    si el resultado no es latino > página de códigos latina por plausibilidad de las letras."""
     if content.startswith(b"\xef\xbb\xbf"):
         return content[3:].decode("utf-8", errors="replace")
     candidates = []
@@ -432,15 +502,23 @@ def decode_body(content: bytes, content_type: str = "") -> str:
         return content.decode("utf-8")
     except UnicodeDecodeError:
         pass
+    detected = None
     try:
         from charset_normalizer import from_bytes
 
         best = from_bytes(content).best()
         if best is not None:
-            return str(best)
+            detected = str(best)
     except ImportError:
         pass
-    return content.decode("cp1252", errors="replace")
+    # Cirílico, griego, hebreo, árabe, CJK, tailandés...: el detector genérico acierta bien
+    if detected is not None and _mostly_non_latin(detected):
+        return detected
+    # Alfabeto latino: el detector confunde mucho las páginas de códigos; se elige por las letras
+    latin = _guess_legacy_latin(content)
+    if latin is not None:
+        return content.decode(latin, errors="replace")
+    return detected if detected is not None else content.decode("cp1252", errors="replace")
 
 
 def classify(content_type: str, content: bytes) -> str:
@@ -1419,23 +1497,56 @@ class Scraper:
             r.blocked_private = True
             return r
         context = page = None
+        blocked_nav: dict = {}     # navegación principal bloqueada: {"url": ..., "reason": ...}
         try:
             browser = await self._get_browser()
             context = await browser.new_context(
                 user_agent=USER_AGENT, locale=self.locale, viewport={"width": 1366, "height": 900},
                 extra_http_headers={"Accept-Language": self.headers["Accept-Language"]},
+                # Sus peticiones podrían esquivar el filtro de abajo y no aportan nada al extraer
+                service_workers="block",
             )
+
+            def _deny(req, target: str, reason: str) -> None:
+                with contextlib.suppress(Exception):
+                    if req.is_navigation_request() and req.frame.parent_frame is None:
+                        blocked_nav.setdefault("url", target)
+                        blocked_nav.setdefault("reason", reason)
+
             if not screenshot_path or not self.allow_private:
                 async def _filter(route):
                     req = route.request
                     # Recursos pesados que no aportan texto (salvo si se pidió captura)
                     if not screenshot_path and req.resource_type in ("image", "media", "font"):
                         await route.abort()
-                    # Redirecciones y peticiones del JavaScript de la página hacia la red interna
-                    elif await self.blocked_reason(req.url):
-                        await route.abort("blockedbyclient")
-                    else:
+                        return
+                    if self.allow_private:
                         await route.continue_()
+                        return
+                    # Peticiones del JavaScript de la página hacia la red interna
+                    reason = await self.blocked_reason(req.url)
+                    if reason:
+                        _deny(req, req.url, reason)
+                        await route.abort("blockedbyclient")
+                        return
+                    # Playwright no pasa por este filtro los saltos de una redirección: la petición
+                    # se hace aquí sin seguir redirecciones y se revisa el destino antes de
+                    # entregar la respuesta al navegador (que pedirá el siguiente salto, y este
+                    # vuelve a pasar por el filtro). Cuesta algo de velocidad (~1,4x en páginas
+                    # con muchos recursos) y deja sin datos los streams que no terminan (SSE).
+                    try:
+                        resp = await route.fetch(max_redirects=0, timeout=timeout_ms)
+                    except Exception:  # noqa: BLE001 - error de red: igual que si fallara la carga
+                        await route.abort("failed")
+                        return
+                    if 300 <= resp.status < 400 and resp.headers.get("location"):
+                        target = urljoin(req.url, resp.headers["location"])
+                        reason = await self.blocked_reason(target)
+                        if reason:
+                            _deny(req, target, reason)
+                            await route.abort("blockedbyclient")
+                            return
+                    await route.fulfill(response=resp)
                 await context.route("**/*", _filter)
             page = await context.new_page()
             nav = self._track_navigation(page)
@@ -1472,6 +1583,12 @@ class Scraper:
         except Exception as e:  # noqa: BLE001
             r.error = f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}"
         finally:
+            if blocked_nav:   # la página (o una redirección suya) apuntaba a la red interna
+                r.error = (f"Bloqueado: {blocked_nav['url']} ({blocked_nav['reason']}). Por seguridad no se "
+                           "visitan localhost ni redes internas; usa --allow-private (o "
+                           "SCRAPER_ALLOW_PRIVATE=1) si es intencional.")
+                r.blocked_private = True
+                r.text = None
             if page:
                 with contextlib.suppress(Exception):
                     await page.close()

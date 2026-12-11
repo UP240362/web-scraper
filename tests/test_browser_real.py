@@ -56,6 +56,12 @@ PAGES = {
           .catch(() => document.getElementById('out').textContent = 'bloqueado');
         </script></body></html>""" % FILLER,
     "/secreto": "credenciales-internas",
+    # Su JavaScript pide una URL del propio sitio que redirige a la red interna
+    "/espia-salto": """<html><head><title>Espía 2</title></head><body><main>%s<p id="out">esperando</p></main><script>
+        fetch('/salto').then(r => r.text())
+          .then(t => document.getElementById('out').textContent = 'FILTRADO ' + t)
+          .catch(() => document.getElementById('out').textContent = 'bloqueado');
+        </script></body></html>""" % FILLER,
     # Formulario cuyo resultado tarda: pulsar Enter sin selector debe esperar a la página nueva
     "/form": """<html><head><title>Form</title></head><body><main>%s
         <form action="/resultado"><input id="q" name="q" autofocus></form></main></body></html>""" % FILLER,
@@ -67,6 +73,8 @@ PAGES = {
         <a id="roto" href="/no-existe">roto</a></main></body></html>""" % FILLER,
 }
 SLOW = {"/resultado": 1.2}
+# Redirecciones: una pública que acaba en la red interna y otra normal dentro del sitio
+REDIRECTS = {"/salto": "http://localhost:PORT/secreto", "/salto-ok": "/resultado"}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -75,6 +83,12 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = self.path.split("?")[0]
         type(self).hits.append(path)
+        if path in REDIRECTS:
+            self.send_response(302)
+            self.send_header("Location", REDIRECTS[path].replace("PORT", str(self.server.server_address[1])))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path in SLOW:
             import time
             time.sleep(SLOW[path])
@@ -221,3 +235,41 @@ async def test_page_javascript_cannot_reach_internal_network(server, browser_ok)
     assert r["success"]
     assert "FILTRADO" not in r["markdown"] and "bloqueado" in r["markdown"]
     assert "/secreto" not in _Handler.hits
+
+
+class _OnlyServer(Scraper):
+    """Deja pasar 127.0.0.1 (el servidor de prueba) pero mantiene bloqueado «localhost»."""
+    base = ""
+
+    async def blocked_reason(self, url):
+        if url.startswith(self.base):
+            return None
+        return await super().blocked_reason(url)
+
+
+async def test_browser_redirect_to_internal_network_is_blocked(server, browser_ok):
+    _Handler.hits.clear()
+    _OnlyServer.base = server
+    async with _OnlyServer(cache_ttl=0) as s:
+        r = await s.scrape(f"{server}/salto", render_js=True, only_main_content=False)
+    assert not r["success"] and r.get("blocked_private")
+    assert "credenciales-internas" not in (r.get("markdown") or "")
+    assert "/secreto" not in _Handler.hits
+
+
+async def test_page_javascript_redirect_to_internal_network_is_blocked(server, browser_ok):
+    _Handler.hits.clear()
+    _OnlyServer.base = server
+    async with _OnlyServer(cache_ttl=0) as s:
+        r = await s.scrape(f"{server}/espia-salto", render_js=True, wait_for="#out:not(:empty)",
+                           wait_ms=500, only_main_content=False)
+    assert r["success"]
+    assert "FILTRADO" not in r["markdown"] and "bloqueado" in r["markdown"]
+    assert "/secreto" not in _Handler.hits
+
+
+async def test_browser_follows_normal_redirects(server, scraper_local):
+    async with scraper_local as s:
+        r = await s.scrape(f"{server}/salto-ok", render_js=True, only_main_content=False)
+    assert r["success"] and r["method"] == "browser"
+    assert r["final_url"].endswith("/resultado") and "Página de resultados" in r["markdown"]

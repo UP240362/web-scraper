@@ -95,3 +95,23 @@ def test_pdf_with_pymupdf4llm(monkeypatch):
     monkeypatch.setattr(scraper, "pdf_engine", lambda: "pymupdf4llm")
     md, meta = scraper.pdf_to_markdown(_tiny_pdf())
     assert "Hola PDF de prueba" in md and meta["pdf_engine"] == "pymupdf4llm"
+
+
+# Páginas sin charset declarado que no son UTF-8: cada una en su página de códigos de siempre
+UNDECLARED = [
+    ("latin-1", "<p>Canción de acción, niño pequeño, educación española</p>"),
+    ("latin-1", "<p>Não há informação disponível sobre a operação; você está à espera, João.</p>"),
+    ("cp1252", "<p>L'été dernier, à Noël, nous étions très contents — garçon, « déjà vu ».</p>"),
+    ("cp1252", "<p>Größere Bäume für die Straße, schöne Grüße aus München.</p>"),
+    ("cp1250", "<p>Zażółć gęślą jaźń, łódź, źrebię, ćma, Kraków jest piękny.</p>"),
+    ("cp1250", "<p>Árvíztűrő tükörfúrógép, Magyarország fővárosa Budapest.</p>"),
+    ("cp1254", "<p>Türkiye Cumhuriyeti'nin başkenti Ankara'dır; en büyük şehri İstanbul'dur.</p>"),
+    ("cp1251", "<p>Москва является столицей Российской Федерации и крупнейшим городом страны.</p>"),
+    ("cp1256", "<p>القاهرة هي عاصمة جمهورية مصر العربية وأكبر مدنها من حيث عدد السكان.</p>"),
+    ("shift_jis", "<p>東京都は日本の首都であり、政治や経済の中心地として知られている。</p>"),
+]
+
+
+@pytest.mark.parametrize("encoding,text", UNDECLARED, ids=[f"{e}-{i}" for i, (e, _) in enumerate(UNDECLARED)])
+def test_decode_undeclared_legacy_encodings(encoding, text):
+    assert decode_body(text.encode(encoding), "text/html") == text

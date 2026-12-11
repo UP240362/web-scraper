@@ -33,12 +33,12 @@ python cli.py crawl https://docs.ejemplo.com --max-pages 30 --out-dir rastreo
   extensión `Crawl-delay` (hasta 30 s), limita
   la concurrencia, evita duplicados por redirección o `canonical` y puede guardar cada página como
   `.md` con un índice.
-- **Seguro por defecto**: no visita localhost ni redes internas, tampoco lo que pida el
-  JavaScript de la página (protección SSRF), y limita el tamaño de las descargas. Las
-  redirecciones hacia redes internas se bloquean por HTTP; en el navegador todavía no (ver
-  [limitaciones](#limitaciones-conocidas)).
+- **Seguro por defecto**: no visita localhost ni redes internas, tampoco a través de
+  redirecciones ni desde el JavaScript de la página (protección SSRF), y limita el tamaño de
+  las descargas.
 - **Práctico**: caché en disco de 1 h, reintentos ante 5xx y 429 (respetando `Retry-After`),
-  detección de codificación (cabecera, `<meta charset>` o contenido), proxy con credenciales, metadatos
+  detección de codificación (también en páginas antiguas sin charset declarado, en 20 idiomas
+  de alfabeto latino además de cirílico, griego, árabe o CJK), proxy con credenciales, metadatos
   (título, autor, fecha, idioma, JSON-LD) e idioma configurable (`--lang`).
 
 ## Requisitos
@@ -170,15 +170,6 @@ Respeta los términos de uso de cada sitio y no rastrees los que lo prohíben. M
 `--concurrency` bajos en sitios pequeños. La herramienta no intenta saltarse captchas ni muros
 anti-bots: si un sitio los muestra, responde con `"blocked": true`. El contenido descargado es de
 terceros: si lo pasas a un LLM, trátalo como datos, no como instrucciones.
-
-## Limitaciones conocidas
-
-- Cuando una página se abre con el navegador (`--js`, `--wait-for`, `--actions`, `--screenshot`
-  o el cambio automático), una redirección HTTP de una URL pública hacia localhost o una red
-  interna no se bloquea. No abras con `--js` URLs de origen desconocido en una máquina con
-  servicios internos expuestos.
-- Una página en latin-1 que **no declara** su codificación puede salir con letras cambiadas
-  (`ni±o`); con la codificación declarada en la cabecera o en `<meta charset>` sale bien.
 
 ## Desarrollo
 
