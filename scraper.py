@@ -3232,6 +3232,13 @@ class Scraper:
                 if r.status_code == 429:
                     return {"error": "El DENUE limitó las peticiones (429); espera un momento."}
                 r.raise_for_status()
+                if body.startswith('"'):        # el DENUE a veces manda el JSON dentro de una cadena JSON
+                    try:
+                        inner = json.loads(body)
+                    except ValueError:
+                        inner = None
+                    if isinstance(inner, str):
+                        body = inner.strip()
                 if not body or body in ("[]", "null"):
                     continue
                 if not body.startswith(("[", "{")):

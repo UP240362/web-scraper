@@ -373,3 +373,15 @@ async def test_places_denue_outside_mexico_uses_osm(monkeypatch):
     assert "OpenStreetMap" in res["attribution"] and denue.call_count == 0
     assert again["cached"] and again["provider"] == "osm"
     assert "solo tiene negocios de México" in forced["error"]
+
+
+@respx.mock
+async def test_places_denue_accepts_double_encoded_json(monkeypatch):
+    """La API real responde con el arreglo JSON dentro de una cadena JSON."""
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    respx.get(url__startswith=DENUE_URL).respond(200, text=json.dumps(json.dumps(DENUE_ROWS)),
+                                                 headers={"content-type": "application/json"})
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("bufetes", near="Aguascalientes")
+    assert res["success"] and res["results_total"] == 2
