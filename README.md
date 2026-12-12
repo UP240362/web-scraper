@@ -210,12 +210,18 @@ inglés; si no reconoce la palabra, busca por nombre del negocio ("Oxxo"). `--ta
 [etiqueta de OpenStreetMap](https://wiki.openstreetmap.org/wiki/Map_features).
 
 La fuente se elige sola en este orden: Google (si hay clave), DENUE (si hay token y el lugar
-está en México con radio de hasta 5 km) y OpenStreetMap. `--provider` fuerza una.
+está en México) y OpenStreetMap. `--provider` fuerza una.
+
+Para cubrir una ciudad entera usa `--area`:
+
+```bash
+python cli.py places abogados --area "Aguascalientes, México" --limit 5000 --out abogados.csv
+```
 
 | Fuente | Cómo activarla | Notas |
 |---|---|---|
 | [OpenStreetMap](https://www.openstreetmap.org/) | (por defecto) | Gratis y sin clave: [Nominatim](https://nominatim.org/) ubica `--near` y [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) busca los lugares (si una instancia está saturada prueba la siguiente). Datos bajo licencia [ODbL](https://www.openstreetmap.org/copyright): cita la fuente al compartirlos. Tiene menos teléfonos y webs que Google. |
-| [DENUE del INEGI](https://www.inegi.org.mx/servicios/api_denue.html) | `INEGI_DENUE_TOKEN=...` | Solo México. Registro oficial de negocios: nombre, razón social, actividad, dirección, teléfono, correo, web y tamaño. Gratis: el token se pide en la página de la API con un correo. Busca hasta 5 km alrededor de `--near`. Cita la fuente según los términos de libre uso del INEGI. |
+| [DENUE del INEGI](https://www.inegi.org.mx/servicios/api_denue.html) | `INEGI_DENUE_TOKEN=...` | Solo México. Registro oficial de negocios: nombre, razón social, actividad, dirección, teléfono, correo, web y tamaño. Gratis: el token se pide en la página de la API con un correo. La API busca 5 km alrededor de un punto; las zonas mayores (`--radius`, `--bbox`, `--area`) se dividen solas en partes de 5 km, hasta 100. Cita la fuente según los términos de libre uso del INEGI. |
 | [Google Places API (New)](https://developers.google.com/maps/documentation/places/web-service/text-search) | `GOOGLE_PLACES_API_KEY=...` | API oficial: añade calificación, número de reseñas y estado del negocio. Requiere un proyecto de Google Cloud con facturación; tiene una cuota gratuita mensual, revisa los precios. Hasta 60 resultados por búsqueda. |
 
 `--emails` visita la web de cada negocio y, si ahí no hay correo, hasta tres páginas de contacto

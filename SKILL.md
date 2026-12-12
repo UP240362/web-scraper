@@ -276,6 +276,7 @@ Los resultados de búsqueda se guardan en caché (`--cache-ttl`, una hora por de
 python cli.py places cafeterías --near "Aguascalientes, México" --radius 2km --limit 20
 python cli.py places dentistas --near "Coyoacán, Ciudad de México" --emails --out dentistas.csv
 python cli.py places --tag shop=car_repair --near "León, Guanajuato"
+python cli.py places abogados --area "Aguascalientes, México" --limit 5000 --out abogados.csv
 ```
 
 Devuelve `places`, cada uno con `position`, `name`, `category`, `address`, `phone`, `website`,
@@ -286,10 +287,11 @@ DENUE, `legal_name` (razón social) y `staff` (personal ocupado).
 | Bandera | Por defecto | Para qué |
 |---|---|---|
 | `--near "lugar"` | — | Dónde buscar: ciudad, colonia o dirección. Obligatorio con OpenStreetMap salvo que uses `--bbox` |
-| `--radius` | 5km | Radio alrededor de `--near`: `800`, `800m`, `2km` (máximo 50km; el DENUE, 5km) |
+| `--radius` | 5km | Radio alrededor de `--near`: `800`, `800m`, `2km` (máximo 50km) |
+| `--area "ciudad"` | — | Toda una ciudad o colonia: busca en su rectángulo completo (según OpenStreetMap). No se combina con `--near`, `--radius` ni `--bbox` |
 | `--bbox` | — | Rectángulo `minLat,minLon,maxLat,maxLon` en lugar de `--near`/`--radius` |
 | `--tag clave=valor` | — | Categoría exacta de OpenStreetMap (repetible), p. ej. `amenity=dentist`, `shop=car_repair` |
-| `--limit N` | 20 | Máximo de lugares (OSM y DENUE hasta 200, Google hasta 60) |
+| `--limit N` | 20 | Máximo de lugares (OSM hasta 200, DENUE hasta 5000, Google hasta 60) |
 | `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados; respeta robots.txt, sin navegador |
 | `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel) o `.jsonl`; responde `saved_to` |
 | `--provider` | auto | `osm`, `denue` o `google` |
@@ -302,8 +304,14 @@ La fuente se elige sola (`auto`):
    gratis (el token se pide en inegi.org.mx/servicios/api_denue.html). Cubre muchos más negocios
    mexicanos que OpenStreetMap, con teléfono, correo y web cuando el negocio los declaró. Busca las
    palabras en el nombre, la razón social y la actividad, y para palabras comunes añade la que usa
-   el DENUE ("abogados" → "bufetes"; lo avisa en `warning`). Solo busca hasta 5 km; en modo auto,
-   con un radio mayor o un lugar fuera de México se usa OpenStreetMap.
+   el DENUE ("abogados" → "bufetes"; lo avisa en `warning`). La API solo busca 5 km alrededor de
+   un punto, así que las zonas mayores se dividen solas en partes (`tiles` dice cuántas) y se juntan
+   sin repetidos; el tope es 100 partes, de sobra para una ciudad pero no para un estado entero. En
+   modo auto, con un lugar fuera de México se usa OpenStreetMap.
+
+   **Para "todos los negocios de una ciudad"** usa `--area "Ciudad, Estado" --limit 5000 --out
+   archivo.csv`: el resultado puede tener cientos de filas, así que no lo leas entero en el
+   contexto; resume con conteos (por colonia, con teléfono, con correo) y entrega el CSV.
 3. **OpenStreetMap** en otro caso: gratis y sin clave, pero con menos teléfonos, webs y horarios.
 
 Cita la fuente si publicas o compartes los datos: la respuesta trae `attribution` (ODbL para

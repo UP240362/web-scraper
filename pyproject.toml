@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-scraper-skill"
-version = "0.7.0"
+version = "0.8.0"
 description = "Web y archivos a Markdown para LLMs: scrape, map, crawl, search y places (negocios de una zona) desde la línea de comandos, con salida JSON."
 readme = "README.md"
 license = "MIT"

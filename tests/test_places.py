@@ -270,7 +270,7 @@ def test_cli_places_args():
     assert a.query == ["cafeterías", "del", "centro"] and a.radius == 1500 and a.tag == ["amenity=cafe"]
     assert cli.build_parser().parse_args(["places", "x", "--radius", "800"]).radius == 800
     for bad in (["--radius", "99km"], ["--radius", "lejos"], ["--bbox", "1,2"], ["--tag", 'a"b'],
-                ["--out", "x.xlsx"], ["--limit", "500"]):
+                ["--out", "x.xlsx"], ["--limit", "6000"]):
         with pytest.raises(cli.ArgumentError):
             cli.build_parser().parse_args(["places", "x", *bad])
 
@@ -352,11 +352,8 @@ async def test_places_denue_errors_and_fallbacks(monkeypatch):
         respx.get(url__startswith=DENUE_URL).respond(
             200, text="No Autorizado, utilice una clave valida. ", headers={"content-type": "text/plain"})
         assert "rechazó el token" in (await s.places("abogados", near="Ags"))["error"]
-        # forzado a denue con radio grande: error; en auto, pasa a OpenStreetMap
-        assert "5 km" in (await s.places("abogados", near="Ags", radius_m=8000, provider="denue"))["error"]
-        respx.post(OVERPASS).respond(200, json={"elements": []}, headers=JSON)
-        res = await s.places("abogados", near="Ags", radius_m=8000)
-        assert res["provider"] == "osm" and "5 km" in res["warning"]
+        # una zona que necesitaría demasiadas búsquedas de 5 km
+        assert "demasiado grande" in (await s.places("abogados", near="Ags", radius_m=50_000))["error"]
 
 
 @respx.mock
@@ -399,3 +396,48 @@ async def test_places_denue_no_results_text_is_empty_not_error(monkeypatch):
     async with Scraper(cache_ttl=0) as s:
         res = await s.places("abogados", near="Aguascalientes")
     assert res["success"] and res["results_total"] == 2
+
+
+def test_denue_tiles_cover_the_box():
+    box = scraper.circle_box(21.88, -102.29, 8000)
+    assert scraper.haversine_m(21.88, -102.29, box[2], -102.29) == pytest.approx(8000, rel=0.01)
+    pts = scraper.denue_tiles(box)
+    assert len(pts) == 9                         # 16 km de lado -> 3 x 3 zonas de <= 7 km
+    s, w, n, e = box
+    hs, hw = (n - s) / 3, (e - w) / 3
+    for lat, lon in pts:                         # el círculo de 5 km de cada zona llega a sus esquinas
+        assert scraper.haversine_m(lat, lon, lat + hs / 2, lon + hw / 2) < scraper.MAX_DENUE_RADIUS
+    assert scraper.denue_tiles((21.87, -102.30, 21.89, -102.28)) == [(pytest.approx(21.88), pytest.approx(-102.29))]
+
+
+@respx.mock
+async def test_places_denue_splits_large_radius(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    far = dict(DENUE_ROWS[1], Id="333", Nombre="MUY LEJOS", Latitud="21.99", Longitud="-102.29")   # ~12 km
+    route = respx.get(url__startswith=DENUE_URL).respond(200, json=[*DENUE_ROWS, far])
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("abogados", near="Aguascalientes", radius_m=8000, limit=5000)
+    assert res["success"] and res["provider"] == "denue" and res["tiles"] == 9
+    assert route.call_count == 18                # 9 zonas x ("abogados", "bufetes")
+    assert [p["name"] for p in res["places"]] == ["RAMIREZ & RAMIREZ ABOGADOS", "DESPACHO LEJANO"]
+    assert "9 partes" in res["warning"]
+    radii = {str(c.request.url).split("/")[-2] for c in route.calls}
+    assert radii == {"5000"}
+
+
+@respx.mock
+async def test_places_area_uses_city_box(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    geo = [dict(GEO[0], boundingbox=["21.80", "21.96", "-102.36", "-102.22"])]
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=geo)
+    route = respx.get(url__startswith=DENUE_URL).respond(200, json=DENUE_ROWS)
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("bufetes", area="Aguascalientes, México", limit=5000)
+        mixed = await s.places("bufetes", area="Aguascalientes", near="Ags")
+    assert res["success"] and res["area"] == "Aguascalientes, México"
+    assert res["bbox"] == [21.80, -102.36, 21.96, -102.22] and res["tiles"] == route.call_count
+    assert res["results_total"] == 2
+    assert "--area" in mixed["error"]
+    a = cli.build_parser().parse_args(["places", "bufetes", "--area", "Ags", "--limit", "5000"])
+    assert a.area == "Ags" and a.limit == 5000
