@@ -226,20 +226,20 @@ def build_parser() -> argparse.ArgumentParser:
     qjs.add_argument("--js", action="store_true", help="Con --scrape: forzar navegador")
     qjs.add_argument("--no-js", action="store_true", help="Con --scrape: nunca usar navegador")
 
-    pl = sub.add_parser("places", help="Negocios y lugares cerca de un sitio (OpenStreetMap o Google Places API)")
+    pl = sub.add_parser("places", help="Negocios y lugares cerca de un sitio (OpenStreetMap, DENUE del INEGI o Google Places API)")
     pl.add_argument("query", nargs="*", help="Qué buscar: categoría (cafeterías, farmacias...) o nombre")
     common(pl, target=False)
     pl.add_argument("--near", help="Dónde: \"Aguascalientes, México\", una colonia, una dirección...")
     pl.add_argument("--radius", type=_distance, default=None,
-                    help="Radio alrededor de --near: 800, 800m o 2km (OSM: 5km por defecto; máximo 50km)")
+                    help="Radio alrededor de --near: 800, 800m o 2km (5km por defecto; máximo 50km, en el DENUE 5km)")
     pl.add_argument("--bbox", type=_checked(parse_bbox), default=None,
                     help="Rectángulo minLat,minLon,maxLat,maxLon en lugar de --near/--radius")
     pl.add_argument("--tag", action="append", default=[], type=_checked(parse_osm_tag),
                     help="Etiqueta de OpenStreetMap, p. ej. shop=car_repair (repetible)")
     pl.add_argument("--limit", type=_bounded(1, MAX_PLACES_OSM), default=20,
-                    help=f"Máximo de lugares (20; OSM hasta {MAX_PLACES_OSM}, Google hasta 60)")
+                    help=f"Máximo de lugares (20; OSM y DENUE hasta {MAX_PLACES_OSM}, Google hasta 60)")
     pl.add_argument("--provider", choices=PLACES_PROVIDERS, default=None,
-                    help="Fuente (auto = Google si hay GOOGLE_PLACES_API_KEY, si no OpenStreetMap)")
+                    help="Fuente (auto = Google si hay GOOGLE_PLACES_API_KEY, DENUE si hay INEGI_DENUE_TOKEN, si no OpenStreetMap)")
     pl.add_argument("--emails", action="store_true",
                     help="Visita la web de cada negocio (y hasta 3 páginas de contacto) para buscar correos publicados")
     pl.add_argument("--out", type=_out_file, default=None, help="Guarda los lugares en un archivo .csv o .jsonl")

@@ -40,7 +40,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 import trafilatura
@@ -1277,12 +1277,32 @@ def _strip_tags(text: str | None) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Lugares y negocios (OpenStreetMap o Google Places API)
+# Lugares y negocios (OpenStreetMap, DENUE del INEGI o Google Places API)
 # --------------------------------------------------------------------------- #
 # No se raspa Google Maps: sus términos lo prohíben y robots.txt de google.com veta /search.
-# Las fuentes son OpenStreetMap (Nominatim + Overpass, abiertas) y la API oficial de Google Places.
+# Las fuentes son OpenStreetMap (Nominatim + Overpass, abiertas), la API oficial del DENUE (INEGI,
+# negocios de México) y la API oficial de Google Places.
 
-PLACES_PROVIDERS = ("auto", "osm", "google")
+PLACES_PROVIDERS = ("auto", "osm", "denue", "google")
+DENUE_ENDPOINT = "https://www.inegi.org.mx/app/api/denue/v1/consulta/Buscar"
+MAX_DENUE_RADIUS = 5000         # la API del DENUE no busca más lejos
+DENUE_ATTRIBUTION = ("Fuente: INEGI, Directorio Estadístico Nacional de Unidades Económicas (DENUE), "
+                     "términos de libre uso de la información del INEGI")
+# Rectángulo aproximado de México: fuera de él el DENUE no tiene datos
+_MEXICO_BOX = (14.3, -118.7, 32.8, -86.5)
+# Palabra (sin acentos, singular) -> palabra de la clase de actividad SCIAN con que el DENUE la nombra
+_DENUE_ALIASES = {
+    "abogado": "bufetes", "despacho juridico": "bufetes", "lawyer": "bufetes", "juridico": "bufetes",
+    "dentista": "dentales", "odontologo": "dentales", "dentist": "dentales",
+    "doctor": "medicina", "medico": "medicina", "consultorio": "medicina",
+    "taller": "automoviles", "mecanico": "automoviles",
+    "gimnasio": "acondicionamiento", "gym": "acondicionamiento",
+    "estetica": "belleza", "barberia": "peluquerias", "salon de belleza": "belleza",
+    "contador": "contabilidad", "contadore": "contabilidad", "despacho contable": "contabilidad",
+    "veterinaria": "veterinarios", "veterinario": "veterinarios",
+    "gasolinera": "gasolina", "tienda": "abarrotes", "miscelanea": "abarrotes",
+    "cafe": "cafeterias", "cafeteria": "cafeterias", "taqueria": "tacos", "pizzeria": "pizzas",
+}
 MAX_PLACES_OSM = 200
 MAX_PLACES_GOOGLE = 60          # la API de Google da como mucho 3 páginas de 20
 DEFAULT_PLACES_RADIUS = 5000    # metros alrededor de --near
@@ -1298,7 +1318,7 @@ OVERPASS_TIMEOUT = 60           # segundos que se le dan al servidor para la con
 GOOGLE_PLACES_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
 OSM_ATTRIBUTION = "© Colaboradores de OpenStreetMap, datos bajo licencia ODbL (openstreetmap.org/copyright)"
 # Las políticas de uso de Nominatim y Overpass piden un User-Agent que identifique a la aplicación
-TOOL_USER_AGENT = "web-scraper/0.6 (+https://github.com/UP240362/web-scraper)"
+TOOL_USER_AGENT = "web-scraper/0.7 (+https://github.com/UP240362/web-scraper)"
 GOOGLE_FIELDS = ("id", "displayName", "formattedAddress", "location", "types", "primaryTypeDisplayName",
                  "nationalPhoneNumber", "internationalPhoneNumber", "websiteUri", "rating",
                  "userRatingCount", "regularOpeningHours.weekdayDescriptions", "googleMapsUri",
@@ -1375,14 +1395,80 @@ _ACCENTS = {"a": "aáà", "e": "eéè", "i": "iíì", "o": "oóò", "u": "uúü"
 
 def places_provider(requested: str | None = None, env: dict | None = None) -> str:
     """Fuente de lugares: la pedida, SCRAPER_PLACES_PROVIDER o, en modo auto, Google si hay
-    GOOGLE_PLACES_API_KEY y si no OpenStreetMap."""
+    GOOGLE_PLACES_API_KEY, el DENUE si hay INEGI_DENUE_TOKEN y si no OpenStreetMap."""
     env = os.environ if env is None else env
     choice = (requested or env.get("SCRAPER_PLACES_PROVIDER") or "auto").strip().lower()
     if choice not in PLACES_PROVIDERS:
         raise ValueError(f"Fuente desconocida: {choice!r}. Usa una de: {', '.join(PLACES_PROVIDERS)}.")
     if choice != "auto":
         return choice
-    return "google" if env.get("GOOGLE_PLACES_API_KEY", "").strip() else "osm"
+    if env.get("GOOGLE_PLACES_API_KEY", "").strip():
+        return "google"
+    return "denue" if env.get("INEGI_DENUE_TOKEN", "").strip() else "osm"
+
+
+def in_mexico(lat: float, lon: float) -> bool:
+    s, w, n, e = _MEXICO_BOX
+    return s <= lat <= n and w <= lon <= e
+
+
+def denue_conditions(query: str) -> list[str]:
+    """Condiciones para la búsqueda del DENUE: las palabras tal cual y, si el DENUE nombra esa
+    actividad de otra forma ("abogados" -> clase "Bufetes jurídicos"), también esa palabra."""
+    words = re.findall(r"[\w]+", query or "")
+    if not words:
+        return []
+    conds = [",".join(words)]
+    folded = [_singular(w) for w in re.findall(r"[a-z0-9]+", _fold(query))]
+    phrase = " ".join(folded)
+    alias = _DENUE_ALIASES.get(phrase) or next((_DENUE_ALIASES[w] for w in folded if w in _DENUE_ALIASES), None)
+    if alias and alias not in _fold(conds[0]).split(","):
+        conds.append(alias)
+    return conds
+
+
+def _denue_text(v) -> str:
+    return " ".join(str(v or "").split())
+
+
+def parse_denue(items, center: tuple[float, float] | None = None) -> list[dict]:
+    """Registros del DENUE -> lugares, del más cercano al más lejano."""
+    places = []
+    for d in items if isinstance(items, list) else []:
+        if not isinstance(d, dict):
+            continue
+        try:
+            lat, lon = float(d.get("Latitud")), float(d.get("Longitud"))
+        except (TypeError, ValueError):
+            continue
+        street = " ".join(x for x in (_denue_text(d.get("Tipo_vialidad")).title(),
+                                      _denue_text(d.get("Calle")).title(), _denue_text(d.get("Num_Exterior"))) if x)
+        if _denue_text(d.get("Num_Interior")):
+            street += f" int. {_denue_text(d.get('Num_Interior'))}"
+        colonia = _denue_text(d.get("Colonia")).title()
+        cp = _denue_text(d.get("CP"))
+        address = ", ".join(x for x in (street, f"Col. {colonia}" if colonia else "", f"C.P. {cp}" if cp else "",
+                                        _denue_text(d.get("Ubicacion")).title()) if x)
+        email = _valid_email(_denue_text(d.get("Correo_e")))
+        site = _denue_text(d.get("Sitio_internet")).lower()
+        p = {
+            "name": _denue_text(d.get("Nombre")),
+            "legal_name": _denue_text(d.get("Razon_social")),
+            "category": _denue_text(d.get("Clase_actividad")),
+            "address": address or None,
+            "phone": _denue_text(d.get("Telefono")),
+            "website": _web(site) if site and "." in site else None,
+            "emails": [email] if email else [],
+            "staff": _denue_text(d.get("Estrato")),
+            "lat": lat, "lon": lon,
+            "maps_url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=19/{lat}/{lon}",
+            "id": f"denue:{_denue_text(d.get('Id'))}" if d.get("Id") else None,
+        }
+        if center:
+            p["distance_m"] = haversine_m(center[0], center[1], lat, lon)
+        places.append({k: v for k, v in p.items() if k == "name" or v not in (None, "")})
+    places.sort(key=lambda p: p.get("distance_m", 0))
+    return places
 
 
 def parse_bbox(value: str) -> tuple[float, float, float, float]:
@@ -2922,12 +3008,27 @@ class Scraper:
         if box and radius_m is not None:
             out["error"] = "Usa --radius o --bbox, no ambos."
             return out
-        if prov == "osm" and not near and not box:
-            out["error"] = "Con OpenStreetMap indica dónde buscar: --near \"Ciudad, Estado\" o --bbox."
+        auto = not (provider or os.environ.get("SCRAPER_PLACES_PROVIDER"))
+        if prov in ("osm", "denue") and not near and not box:
+            src = "OpenStreetMap" if prov == "osm" else "el DENUE"
+            out["error"] = f"Con {src} indica dónde buscar: --near \"Ciudad, Estado\" o --bbox."
             return out
         warnings = []
-        if tags and prov == "google":
-            warnings.append("--tag solo aplica a OpenStreetMap; se ignoró con Google.")
+        if prov == "denue" and radius_m is not None and int(radius_m) > MAX_DENUE_RADIUS:
+            if auto:      # con un radio mayor, OpenStreetMap sí puede: se cambia de fuente
+                prov = "osm"
+                warnings.append("El DENUE solo busca hasta 5 km a la redonda; para ese radio se usó OpenStreetMap.")
+            else:
+                out["error"] = "El DENUE solo busca hasta 5 km a la redonda: usa --radius 5km o menos."
+                return out
+        if tags and prov == "denue" and not query:
+            if auto:
+                prov = "osm"
+            else:
+                out["error"] = "--tag es solo para OpenStreetMap; con el DENUE escribe qué buscar."
+                return out
+        if tags and prov in ("google", "denue"):
+            warnings.append(f"--tag solo aplica a OpenStreetMap; se ignoró con {prov}.")
         if prov == "google" and not query:
             out["error"] = "Con Google Places hace falta texto de búsqueda (--tag es solo para OpenStreetMap)."
             return out
@@ -2938,7 +3039,7 @@ class Scraper:
         out["provider"] = prov
         lang, region = _primary_lang(self.headers["Accept-Language"])
         endpoints = [os.environ.get("SCRAPER_NOMINATIM_URL", ""), os.environ.get("SCRAPER_OVERPASS_URL", "")]
-        key = "places:" + json.dumps([prov, endpoints, query, near, limit, radius_m, box, tag_filters, lang, region])
+        key = "places:" + json.dumps([prov, auto, endpoints, query, near, limit, radius_m, box, tag_filters, lang, region])
 
         res = self.cache.get(key) if use_cache else None
         if res is not None:
@@ -2947,12 +3048,25 @@ class Scraper:
             try:
                 if prov == "google":
                     res = await self._places_google(query, near, limit, radius_m, box, lang, region, use_cache)
+                elif prov == "denue":
+                    res = await self._places_denue(query, near, radius_m, box, use_cache)
+                    if res.get("outside_mexico") and auto:
+                        prov = "osm"
+                        res = await self._places_osm(query, near, limit, radius_m, box, tag_filters, lang,
+                                                     use_cache)
+                        res["warning"] = " ".join(x for x in (
+                            "El lugar está fuera de México (el DENUE solo cubre México); se usó OpenStreetMap.",
+                            res.get("warning")) if x)
+                    elif res.get("outside_mexico"):
+                        res = {"error": "El DENUE solo tiene negocios de México; usa --provider osm."}
                 else:
                     res = await self._places_osm(query, near, limit, radius_m, box, tag_filters, lang, use_cache)
+                out["provider"] = prov
             except httpx.HTTPError as e:
                 res = {"error": f"No se pudo consultar {prov}: {type(e).__name__}: {e}"}
             except ValueError:
                 res = {"error": f"{prov} no devolvió JSON válido; inténtalo de nuevo en un momento."}
+            res.setdefault("provider", prov)
             if not res.get("error") and use_cache:
                 self.cache.set(key, res)
         if res.get("error"):
@@ -2963,8 +3077,12 @@ class Scraper:
         for k in ("center", "radius_m", "bbox"):
             if res.get(k) is not None:
                 out[k] = res[k]
-        if prov == "osm":
+        if res.get("provider"):          # resultado de caché tras un cambio automático de fuente
+            out["provider"] = res["provider"]
+        if out["provider"] == "osm":
             out["attribution"] = OSM_ATTRIBUTION
+        elif out["provider"] == "denue":
+            out["attribution"] = DENUE_ATTRIBUTION
         if res.get("warning"):
             warnings.append(res["warning"])
         if not places:
@@ -3074,6 +3192,60 @@ class Scraper:
         if name_re and not tag_filters:
             res["warning"] = ("No reconocí la categoría; busqué negocios cuyo nombre contiene esas palabras. "
                               "Para una categoría exacta usa --tag (p. ej. --tag shop=car_repair).")
+        return res
+
+    async def _places_denue(self, query, near, radius_m, box, use_cache) -> dict:
+        """Búsqueda en el DENUE del INEGI (API oficial y gratuita, requiere INEGI_DENUE_TOKEN)."""
+        token = os.environ.get("INEGI_DENUE_TOKEN", "").strip()
+        if not token:
+            return {"error": "Falta INEGI_DENUE_TOKEN con el token gratuito de la API del DENUE "
+                             "(se pide en inegi.org.mx/servicios/api_denue.html)."}
+        res: dict = {}
+        if box:
+            s, w, n, e = box
+            center = ((s + n) / 2, (w + e) / 2)
+            radius = min(MAX_DENUE_RADIUS, haversine_m(s, w, n, e) // 2 + 1)
+            res["bbox"] = list(box)
+        else:
+            geo = await self.geocode(near, use_cache)
+            if not geo:
+                return {"error": f"No encontré «{near}»; escribe ciudad, estado y país "
+                                 "(p. ej. \"Aguascalientes, México\") o usa --bbox."}
+            center = (geo["lat"], geo["lon"])
+            radius = int(radius_m or MAX_DENUE_RADIUS)
+            res.update(center={"lat": geo["lat"], "lon": geo["lon"], "name": geo.get("name")}, radius_m=radius)
+        if not in_mexico(*center):
+            return {"outside_mexico": True}
+        conds = denue_conditions(query)
+        if not conds:
+            return {"error": "Escribe qué buscar (p. ej. \"abogados\" o el nombre del negocio)."}
+        merged: dict[str, dict] = {}
+        async with self._tool_client(timeout=max(self.timeout, 30.0)) as client:
+            for cond in conds:
+                url = (f"{DENUE_ENDPOINT}/{quote(cond, safe=',')}/{center[0]:.6f},{center[1]:.6f}/"
+                       f"{radius}/{quote(token, safe='')}")
+                r = await client.get(url, headers={"Accept": "application/json"})
+                body = r.text.strip()
+                if "no autorizado" in body[:200].lower() or r.status_code in (401, 403):
+                    return {"error": "El INEGI rechazó el token: revisa INEGI_DENUE_TOKEN "
+                                     "(se pide gratis en inegi.org.mx/servicios/api_denue.html)."}
+                if r.status_code == 429:
+                    return {"error": "El DENUE limitó las peticiones (429); espera un momento."}
+                r.raise_for_status()
+                if not body or body in ("[]", "null"):
+                    continue
+                if not body.startswith(("[", "{")):
+                    if "captcha" in body.lower() or "bot" in body.lower():
+                        return {"error": "El sitio del INEGI respondió con una verificación anti-bots en lugar "
+                                         "de datos; espera un rato y repite.", "blocked": True}
+                    return {"error": f"El DENUE respondió algo inesperado: {body[:150]}"}
+                data = json.loads(body)
+                for p in parse_denue(data, center):
+                    merged.setdefault(p.get("id") or f"{p['name']}|{p['lat']}|{p['lon']}", p)
+        res["places"] = sorted(merged.values(), key=lambda p: p.get("distance_m", 0))
+        if len(conds) > 1:
+            res["warning"] = (f"Busqué «{conds[0].replace(',', ' ')}» y también «{conds[1]}», que es como el "
+                              "DENUE nombra esa actividad.")
         return res
 
     async def _places_google(self, query, near, limit, radius_m, box, lang, region, use_cache) -> dict:

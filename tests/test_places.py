@@ -154,7 +154,7 @@ async def test_places_osm_all_instances_fail_reports_each():
     respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
     async with Scraper(cache_ttl=3600) as s:
         res = await s.places("cafe", near="Aguascalientes")
-        assert not s.cache.get("places:" + json.dumps(["osm", ["", ""], "cafe", "Aguascalientes", 20, None, None,
+        assert not s.cache.get("places:" + json.dumps(["osm", True, ["", ""], "cafe", "Aguascalientes", 20, None, None,
                                                         [], "es", "MX"]))
     assert not res["success"]
     assert "HTTP 429" in res["error"] and "base de datos caída" in res["error"] and "timed out" in res["error"]
@@ -285,3 +285,91 @@ def test_cli_places_writes_csv(tmp_path, capsys):
     assert code == 0 and res["saved_to"] == str(out.resolve())
     assert list(res)[-1] == "places"
     assert len(list(csv.DictReader(open(out, encoding="utf-8-sig")))) == 3
+
+
+# ---------------------------------------------------------------- DENUE (INEGI)
+
+DENUE_ROWS = [
+    {"CLEE": "1", "Id": "111", "Nombre": "RAMIREZ & RAMIREZ ABOGADOS", "Razon_social": "",
+     "Clase_actividad": "Bufetes jurídicos", "Estrato": "0 a 5 personas", "Tipo_vialidad": "CALLE",
+     "Calle": "CRISTOBAL COLON", "Num_Exterior": "116", "Num_Interior": "", "Colonia": "CENTRO",
+     "CP": "20000", "Ubicacion": "AGUASCALIENTES, Aguascalientes, AGUASCALIENTES",
+     "Telefono": "4499155427", "Correo_e": "CONTACTO@RYR.MX", "Sitio_internet": "WWW.RYR.MX",
+     "Tipo": "Fijo", "Longitud": "-102.2965", "Latitud": "21.8812"},
+    {"CLEE": "2", "Id": "222", "Nombre": "DESPACHO LEJANO", "Clase_actividad": "Bufetes jurídicos",
+     "Calle": "MADERO", "Num_Exterior": "5", "Num_Interior": "B", "Colonia": "", "CP": "",
+     "Ubicacion": "", "Telefono": "", "Correo_e": "", "Sitio_internet": "", "Estrato": "",
+     "Longitud": "-102.28", "Latitud": "21.89"},
+]
+DENUE_URL = scraper.DENUE_ENDPOINT
+
+
+def test_denue_conditions_and_parse():
+    assert scraper.denue_conditions("abogados") == ["abogados", "bufetes"]
+    assert scraper.denue_conditions("Bufetes jurídicos") == ["Bufetes,jurídicos"]
+    assert scraper.denue_conditions("ferreterías") == ["ferreterías"]
+    assert scraper.denue_conditions("") == []
+    places = scraper.parse_denue(DENUE_ROWS, center=(21.88, -102.2967))
+    p = places[0]
+    assert p["name"] == "RAMIREZ & RAMIREZ ABOGADOS" and p["category"] == "Bufetes jurídicos"
+    assert p["address"] == ("Calle Cristobal Colon 116, Col. Centro, C.P. 20000, "
+                            "Aguascalientes, Aguascalientes, Aguascalientes")
+    assert p["phone"] == "4499155427" and p["emails"] == ["contacto@ryr.mx"]
+    assert p["website"] == "https://www.ryr.mx/" and p["id"] == "denue:111" and p["staff"] == "0 a 5 personas"
+    assert places[1]["address"] == "Madero 5 int. B" and "phone" not in places[1]
+    assert scraper.parse_denue({"error": "x"}) == [] and scraper.parse_denue([{"Latitud": "x"}]) == []
+
+
+def test_places_provider_denue_order():
+    assert scraper.places_provider(env={"INEGI_DENUE_TOKEN": "t"}) == "denue"
+    assert scraper.places_provider(env={"INEGI_DENUE_TOKEN": "t", "GOOGLE_PLACES_API_KEY": "k"}) == "google"
+    assert scraper.places_provider("denue", env={}) == "denue"
+    assert scraper.in_mexico(21.88, -102.29) and not scraper.in_mexico(40.4, -3.7)
+
+
+@respx.mock
+async def test_places_denue_merges_alias_search(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "mi-token")
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    route = respx.get(url__startswith=DENUE_URL).mock(side_effect=[
+        httpx.Response(200, json=DENUE_ROWS[:1]), httpx.Response(200, json=DENUE_ROWS)])
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("abogados", near="Aguascalientes", radius_m=2000, emails=True)
+    assert res["success"] and res["provider"] == "denue" and res["results_total"] == 2
+    assert "INEGI" in res["attribution"] and "bufetes" in res["warning"]
+    urls = [str(c.request.url) for c in route.calls]
+    assert urls[0] == f"{DENUE_URL}/abogados/21.880000,-102.290000/2000/mi-token"
+    assert urls[1].startswith(f"{DENUE_URL}/bufetes/")
+    assert res["places"][0]["emails"] == ["contacto@ryr.mx"]   # ya traía correo: no se visita la web
+
+
+@respx.mock
+async def test_places_denue_errors_and_fallbacks(monkeypatch):
+    async with Scraper(cache_ttl=0) as s:
+        assert "INEGI_DENUE_TOKEN" in (await s.places("abogados", near="Ags", provider="denue"))["error"]
+        monkeypatch.setenv("INEGI_DENUE_TOKEN", "malo")
+        respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+        respx.get(url__startswith=DENUE_URL).respond(
+            200, text="No Autorizado, utilice una clave valida. ", headers={"content-type": "text/plain"})
+        assert "rechazó el token" in (await s.places("abogados", near="Ags"))["error"]
+        # forzado a denue con radio grande: error; en auto, pasa a OpenStreetMap
+        assert "5 km" in (await s.places("abogados", near="Ags", radius_m=8000, provider="denue"))["error"]
+        respx.post(OVERPASS).respond(200, json={"elements": []}, headers=JSON)
+        res = await s.places("abogados", near="Ags", radius_m=8000)
+        assert res["provider"] == "osm" and "5 km" in res["warning"]
+
+
+@respx.mock
+async def test_places_denue_outside_mexico_uses_osm(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=[{"lat": "40.41", "lon": "-3.70"}])
+    denue = respx.get(url__startswith=DENUE_URL).respond(200, json=[])
+    respx.post(OVERPASS).respond(200, json=ELEMENTS, headers=JSON)
+    async with Scraper(cache_ttl=3600) as s:
+        res = await s.places("cafe", near="Madrid")
+        again = await s.places("cafe", near="Madrid")
+        forced = await s.places("cafe", near="Madrid", provider="denue")
+    assert res["success"] and res["provider"] == "osm" and "fuera de México" in res["warning"]
+    assert "OpenStreetMap" in res["attribution"] and denue.call_count == 0
+    assert again["cached"] and again["provider"] == "osm"
+    assert "solo tiene negocios de México" in forced["error"]

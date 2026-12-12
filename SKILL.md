@@ -1,6 +1,6 @@
 ---
 name: web-scraper
-description: Convierte páginas web, PDFs y archivos locales (HTML, CSV, JSON, texto) en Markdown limpio, busca en la web, lista las URLs de un sitio y lo rastrea, y encuentra negocios y lugares cerca de una ciudad (OpenStreetMap o Google Places API) con teléfono, web y correos publicados, exportables a CSV. Úsala para buscar fuentes; para leer, resumir o extraer datos de una URL, de un archivo o de varias páginas de un sitio; o para listas de negocios de una zona.
+description: Convierte páginas web, PDFs y archivos locales (HTML, CSV, JSON, texto) en Markdown limpio, busca en la web, lista las URLs de un sitio y lo rastrea, y encuentra negocios y lugares cerca de una ciudad (OpenStreetMap, DENUE del INEGI para México o Google Places API) con teléfono, web y correos publicados, exportables a CSV. Úsala para buscar fuentes; para leer, resumir o extraer datos de una URL, de un archivo o de varias páginas de un sitio; o para listas de negocios de una zona.
 ---
 
 # Web scraper
@@ -280,25 +280,38 @@ python cli.py places --tag shop=car_repair --near "León, Guanajuato"
 
 Devuelve `places`, cada uno con `position`, `name`, `category`, `address`, `phone`, `website`,
 `emails`, `opening_hours`, `lat`, `lon`, `distance_m` (desde el centro de `--near`), `maps_url` e
-`id`. Con Google también `rating`, `reviews` y `status` (p. ej. `CLOSED_PERMANENTLY`).
+`id`. Con Google también `rating`, `reviews` y `status` (p. ej. `CLOSED_PERMANENTLY`); con el
+DENUE, `legal_name` (razón social) y `staff` (personal ocupado).
 
 | Bandera | Por defecto | Para qué |
 |---|---|---|
 | `--near "lugar"` | — | Dónde buscar: ciudad, colonia o dirección. Obligatorio con OpenStreetMap salvo que uses `--bbox` |
-| `--radius` | 5km (OSM) | Radio alrededor de `--near`: `800`, `800m`, `2km` (máximo 50km) |
+| `--radius` | 5km | Radio alrededor de `--near`: `800`, `800m`, `2km` (máximo 50km; el DENUE, 5km) |
 | `--bbox` | — | Rectángulo `minLat,minLon,maxLat,maxLon` en lugar de `--near`/`--radius` |
 | `--tag clave=valor` | — | Categoría exacta de OpenStreetMap (repetible), p. ej. `amenity=dentist`, `shop=car_repair` |
-| `--limit N` | 20 | Máximo de lugares (OSM hasta 200, Google hasta 60) |
+| `--limit N` | 20 | Máximo de lugares (OSM y DENUE hasta 200, Google hasta 60) |
 | `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados; respeta robots.txt, sin navegador |
 | `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel) o `.jsonl`; responde `saved_to` |
-| `--provider` | auto | `osm` o `google` |
+| `--provider` | auto | `osm`, `denue` o `google` |
 
 La fuente se elige sola (`auto`):
 
 1. **Google Places API** si existe `GOOGLE_PLACES_API_KEY` (API oficial, de pago con cuota gratuita
    mensual; trae calificaciones y más teléfonos y webs).
-2. **OpenStreetMap** en otro caso: gratis y sin clave, pero con menos teléfonos, webs y horarios.
-   La respuesta trae `attribution`: menciónala si publicas o compartes los datos (licencia ODbL).
+2. **DENUE del INEGI** si existe `INEGI_DENUE_TOKEN`: el registro oficial de negocios de México,
+   gratis (el token se pide en inegi.org.mx/servicios/api_denue.html). Cubre muchos más negocios
+   mexicanos que OpenStreetMap, con teléfono, correo y web cuando el negocio los declaró. Busca las
+   palabras en el nombre, la razón social y la actividad, y para palabras comunes añade la que usa
+   el DENUE ("abogados" → "bufetes"; lo avisa en `warning`). Solo busca hasta 5 km; en modo auto,
+   con un radio mayor o un lugar fuera de México se usa OpenStreetMap.
+3. **OpenStreetMap** en otro caso: gratis y sin clave, pero con menos teléfonos, webs y horarios.
+
+Cita la fuente si publicas o compartes los datos: la respuesta trae `attribution` (ODbL para
+OpenStreetMap, términos de libre uso del INEGI para el DENUE).
+
+Los datos son lo que la fuente tiene registrado: si a un negocio le falta la web o el teléfono, no
+es un fallo de la herramienta. Puedes buscarlo con `search "nombre del negocio ciudad"` y avisar
+al usuario de que ese dato salió de la web, no de la fuente.
 
 Con OpenStreetMap, la búsqueda entiende categorías comunes en español o inglés (cafeterías,
 farmacias, hoteles, talleres, dentistas, gimnasios…). Si no reconoce la palabra busca negocios cuyo
