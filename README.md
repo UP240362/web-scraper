@@ -35,8 +35,9 @@ python cli.py C:\Users\ana\Documents\ventas.csv              # archivo local →
 - **Negocios y lugares** (`places`): cafeterías, dentistas, talleres… cerca de una ciudad o
   dentro de un rectángulo, con dirección, teléfono, web, horario y coordenadas, desde
   OpenStreetMap (gratis), el DENUE del INEGI (negocios de México, gratis con token) o la API
-  oficial de Google Places. `--emails` busca los correos que cada
-  negocio publica en su web y `--out` guarda la lista en CSV o JSONL.
+  oficial de Google Places. `--emails` busca los correos, redes
+  sociales y WhatsApp que cada negocio publica en su web; `--out` guarda la lista en CSV, JSONL,
+  Excel (.xlsx) o un mapa HTML, y `--compare` marca los nuevos frente a una lista anterior.
 - **Archivos locales**: `scrape` acepta una ruta en lugar de una URL y lee PDF, HTML, CSV/TSV
   (como tabla Markdown), JSON, Markdown, texto y XML, sin red ni caché.
 - **Acciones en la página**: clic, escribir, teclas, scroll infinito y esperas antes de extraer
@@ -238,7 +239,22 @@ oficial y en Google según la categoría o el nombre. `--keep-all` los conserva 
 
 `--emails` visita la web de cada negocio y, si ahí no hay correo, hasta tres páginas de contacto
 del mismo sitio, con las mismas reglas que el resto de la herramienta: respeta `robots.txt`, no
-entra a redes internas y no usa navegador.
+entra a redes internas y no usa navegador. De paso toma los enlaces a Facebook, Instagram, TikTok,
+X, LinkedIn, YouTube y WhatsApp (wa.me).
+
+En México cada lugar trae además `phone_e164` (+52…), `colonia`, `cp` y `municipio`.
+
+```bash
+# Excel y mapa a la vez; la próxima vez, comparar con la lista de hoy
+python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --out abogados.csv --out abogados.xlsx --out mapa.html
+python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --compare abogados.csv --out abogados_nuevos.xlsx
+# si Google Maps se cortó (tiempo o bloqueo): seguir donde se quedó
+python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --resume --out abogados.csv
+```
+
+El mapa HTML usa [Leaflet](https://leafletjs.com/) desde unpkg (con verificación de integridad) y
+los mosaicos de OpenStreetMap: necesita internet para verse. El Excel se genera sin dependencias
+extra.
 
 **Google Maps y todas las fuentes**: `--provider gmaps` lee la web pública de Google Maps con el
 navegador (sin proxies ni trucos contra la detección), dividiendo la zona cuando la lista de

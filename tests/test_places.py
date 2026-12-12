@@ -96,7 +96,8 @@ def test_write_places_file_csv_and_jsonl(tmp_path):
     out = scraper.write_places_file(places, str(tmp_path / "x" / "l.csv"))
     rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
     assert rows[0]["name"] == "Café Ñandú" and rows[0]["emails"] == "a@b.mx; c@d.mx"
-    assert list(rows[0]) == list(scraper.PLACES_CSV_COLUMNS)
+    # "relevant" y "change" solo aparecen si algún lugar los trae
+    assert list(rows[0]) == [c for c in scraper.PLACES_CSV_COLUMNS if c not in ("relevant", "change")]
     out = scraper.write_places_file(places, str(tmp_path / "l.jsonl"))
     assert json.loads(open(out, encoding="utf-8").read())["name"] == "Café Ñandú"
     with pytest.raises(ValueError):
@@ -266,11 +267,13 @@ async def test_places_emails_never_visit_private_addresses(fake_dns):
 
 def test_cli_places_args():
     a = cli.build_parser().parse_args(["places", "cafeterías", "del", "centro", "--near", "Ags",
-                                       "--radius", "1.5km", "--tag", "amenity=cafe", "--out", "x.csv"])
+                                       "--radius", "1.5km", "--tag", "amenity=cafe", "--out", "x.csv",
+                                       "--out", "mapa.html", "--resume"])
+    assert a.out == ["x.csv", "mapa.html"] and a.resume
     assert a.query == ["cafeterías", "del", "centro"] and a.radius == 1500 and a.tag == ["amenity=cafe"]
     assert cli.build_parser().parse_args(["places", "x", "--radius", "800"]).radius == 800
     for bad in (["--radius", "99km"], ["--radius", "lejos"], ["--bbox", "1,2"], ["--tag", 'a"b'],
-                ["--out", "x.xlsx"], ["--limit", "20000"]):
+                ["--out", "x.txt"], ["--compare", "x.xlsx"], ["--limit", "20000"]):
         with pytest.raises(cli.ArgumentError):
             cli.build_parser().parse_args(["places", "x", *bad])
 
@@ -619,7 +622,7 @@ async def test_places_gmaps_synonyms_relevance_and_keep_all(monkeypatch):
     seen = {}
 
     async def fake_gmaps(self, query, near, radius_m, box, limit, details, use_cache, max_time=None,
-                         queries=None, polygon=None):
+                         queries=None, polygon=None, resume=False):
         seen.update(queries=queries, polygon=polygon, max_time=max_time)
         return {"places": [
             {"name": "Pérez Abogados", "category": "Abogado", "lat": 21.8, "lon": -102.8, "id": "gmaps:1"},
@@ -639,3 +642,231 @@ async def test_places_gmaps_synonyms_relevance_and_keep_all(monkeypatch):
                                                                     ("Fiscalía General", False)]
     assert exact["success"] and seen["queries"] == ["abogados"]
     assert seen["polygon"] == SQUARE and seen["max_time"] == scraper.GMAPS_MAX_SECONDS_STATE
+
+
+# ---------------------------------------------------------------- redes, datos ordenados y archivos
+
+def test_social_and_whatsapp_links():
+    html = ('<a href="https://www.facebook.com/DespachoX/">f</a>'
+            '<a href="https://facebook.com/sharer/sharer.php?u=x">compartir</a>'
+            '<a href="https://wa.me/524491234567?text=hola">w</a>'
+            '<a href="https://api.whatsapp.com/send?phone=4497654321">w2</a>'
+            '<a href="/instagram">interno</a><a href="https://instagram.com/desp.x">i</a>'
+            '<a href="https://twitter.com/intent/tweet?text=x">tw</a><a href="https://x.com/despx">x</a>'
+            '<a href="https://www.tiktok.com/@despx">t</a>')
+    found = scraper.extract_social(html, "https://despx.mx/")
+    assert found == {"facebook": "https://facebook.com/DespachoX", "whatsapp": "+524491234567",
+                     "instagram": "https://instagram.com/desp.x", "x": "https://x.com/despx",
+                     "tiktok": "https://tiktok.com/@despx"}
+    assert scraper.whatsapp_number("https://api.whatsapp.com/send?phone=4497654321") == "+524497654321"
+    assert scraper.whatsapp_number("https://wa.me/5214491234567") == "+524491234567"
+    assert scraper.whatsapp_number("https://ejemplo.mx/wa.me/1") is None
+    assert scraper.social_network("https://m.facebook.com/x") == "facebook" and scraper.social_network("https://a.mx") is None
+    p = {}
+    scraper.set_social(p, found)
+    assert p["facebook"] and p["whatsapp"] == "+524491234567" and p["social"] == ["https://x.com/despx",
+                                                                                   "https://tiktok.com/@despx"]
+    # perfil por número de Facebook
+    assert scraper.extract_social('<a href="https://m.facebook.com/profile.php?id=123&ref=x">p</a>', "https://a.mx")[
+        "facebook"] == "https://facebook.com/profile.php?id=123"
+
+
+def test_phone_address_and_tidy():
+    assert scraper.mx_phone("449 123 4567") == "+524491234567"
+    assert scraper.mx_phone("+52 1 449 123 4567") == "+524491234567"
+    assert scraper.mx_phone("(449) 123-45-67, 449 000 0000") == "+524491234567"
+    assert scraper.mx_phone("044 449 123 4567") == "+524491234567"
+    assert scraper.mx_phone("123") is None and scraper.mx_phone(None) is None
+    assert scraper.address_parts("Calle Colón 116, Col. Centro, C.P. 20000, Aguascalientes") == {
+        "colonia": "Centro", "cp": "20000"}
+    assert scraper.address_parts("Av. Madero 123, Fracc. Las Américas, 20230 Aguascalientes, Ags.") == {
+        "colonia": "Las Américas", "cp": "20230", "municipio": "Aguascalientes"}
+    p = scraper.tidy_place({"name": "a", "website": "https://www.facebook.com/abc", "lat": 21.8, "lon": -102.3,
+                            "phone": "4491234567", "address": "Madero 5, 20000 Aguascalientes, Ags."})
+    assert "website" not in p and p["facebook"] == "https://www.facebook.com/abc"
+    assert p["phone_e164"] == "+524491234567" and p["cp"] == "20000" and p["municipio"] == "Aguascalientes"
+    far = scraper.tidy_place({"name": "b", "phone": "4491234567", "lat": 40.4, "lon": -3.7})   # fuera de México
+    assert "phone_e164" not in far
+    p = scraper.parse_denue([{**DENUE_ROWS[0], "Ubicacion": "JESUS MARIA, Jesús María, AGUASCALIENTES"}])[0]
+    assert p["colonia"] == "Centro" and p["cp"] == "20000" and p["municipio"] == "Jesús María"
+
+
+def test_gmaps_card_address_in_category_slot():
+    href = "https://www.google.com/maps/place/X/data=!3d21.8!4d-102.3!19sChIJabcdefghij?authuser=0"
+    p = scraper.parse_gmaps_card("X", "X\nAv. Las Américas 401", href)
+    assert p["address"] == "Av. Las Américas 401" and "category" not in p
+    p = scraper.parse_gmaps_card("X", "X\nAbogado · Calle Madero 5", href)
+    assert p["category"] == "Abogado" and p["address"] == "Calle Madero 5"
+
+
+def test_checkpoints(monkeypatch):
+    scraper.save_checkpoint("k1", {"found": [{"id": "a"}], "level": [], "searches": 3})
+    assert scraper.load_checkpoint("k1")["searches"] == 3 and scraper.load_checkpoint("otra") is None
+    path = scraper._checkpoint_path("k1")
+    old = path.stat().st_mtime - scraper.CHECKPOINT_MAX_AGE - 10
+    import os
+    os.utime(path, (old, old))
+    assert scraper.load_checkpoint("k1") is None             # caducado
+    scraper.save_checkpoint("k1", {"x": 1})
+    scraper.drop_checkpoint("k1")
+    assert scraper.load_checkpoint("k1") is None
+    scraper.drop_checkpoint("nunca-existió")
+
+
+def test_compare_places_and_load_previous(tmp_path):
+    prev = [{"name": "Pérez Abogados", "id": "gmaps:1", "lat": 21.8, "lon": -102.3},
+            {"name": "Bufete Gómez Ruiz", "id": "denue:9", "lat": 21.81, "lon": -102.31, "phone": "4491112233"},
+            {"name": "Cerrado SC", "id": "denue:5", "lat": 21.7, "lon": -102.2}]
+    path = scraper.write_places_file(prev, str(tmp_path / "antes.csv"))
+    loaded = scraper.load_places_file(path)
+    assert loaded[0]["lat"] == 21.8 and loaded[1]["phone"] == "4491112233"
+    now = [{"name": "Pérez Abogados", "id": "gmaps:1", "lat": 21.8, "lon": -102.3},
+           {"name": "Gómez Ruiz Bufete", "ids": ["gmaps:7"], "lat": 21.8101, "lon": -102.3101, "phone": "449 111 2233"},
+           {"name": "Nuevo Despacho Ortiz", "id": "gmaps:8", "lat": 21.9, "lon": -102.4}]
+    gone = scraper.compare_places(now, loaded)
+    assert [p["change"] for p in now] == ["sin cambio", "sin cambio", "nuevo"]
+    assert [g["name"] for g in gone] == ["Cerrado SC"] and gone[0]["change"] == "ya no aparece"
+    with pytest.raises(ValueError):
+        scraper.load_places_file(str(tmp_path / "x.xlsx"))
+
+
+def test_write_xlsx_and_map(tmp_path):
+    import zipfile
+    import xml.etree.ElementTree as ET
+    evil = '</script><img src=x onerror=alert(1)>'
+    places = [{"position": 1, "name": "=HYPERLINK(\"x\")", "emails": ["a@b.mx"], "lat": 21.8, "lon": -102.3,
+               "phone": "+52 449 123 4567", "sources": ["gmaps", "denue"]},
+              {"position": 2, "name": evil, "lat": 21.9, "lon": -102.2, "website": "javascript:alert(1)"}]
+    out = scraper.write_places_file(places, str(tmp_path / "l.xlsx"))
+    with zipfile.ZipFile(out) as z:
+        sheet = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+        assert "xl/styles.xml" in z.namelist()
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    texts = [t.text for t in sheet.iter("{%s}t" % ns["m"])]
+    assert texts[:3] == ["position", "name", "category"] and '=HYPERLINK("x")' in texts and evil in texts
+    assert sheet.find("m:autoFilter", ns) is not None
+    nums = [v.text for v in sheet.iter("{%s}v" % ns["m"])]
+    assert "21.8" in nums                                   # números como números
+    out = scraper.write_places_file(places, str(tmp_path / "mapa.html"), title="abogados <b>", provider="todas")
+    html = open(out, encoding="utf-8").read()
+    assert "leaflet@1.9.4" in html and "integrity=" in html and "<title>abogados &lt;b&gt;</title>" in html
+    assert evil not in html and "\\u003c/script\\u003e" in html     # los datos no pueden cerrar el <script>
+    data = html.split('type="application/json">', 1)[1].split("</script>", 1)[0]
+    assert json.loads(data)["places"][1]["name"] == evil
+    # CSV: una fórmula en el nombre no se ejecuta en Excel, un teléfono sí se queda igual
+    out = scraper.write_places_file(places, str(tmp_path / "l.csv"))
+    rows = list(csv.DictReader(open(out, encoding="utf-8-sig")))
+    assert rows[0]["name"].startswith("'=") and rows[0]["phone"] == "+52 449 123 4567"
+
+
+@respx.mock
+async def test_places_emails_also_collect_social_and_whatsapp():
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    respx.post(OVERPASS).respond(200, json=ELEMENTS, headers=JSON)
+    respx.get("https://cafelejano.mx/robots.txt").respond(404)
+    respx.get("https://cafelejano.mx/").respond(200, headers=HTML, text=(
+        '<html><body><a href="mailto:hola@cafelejano.mx">correo</a>'
+        '<a href="https://www.instagram.com/cafelejano/">ig</a>'
+        '<a href="https://wa.me/524490000000">WhatsApp</a></body></html>'))
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("cafe", near="Aguascalientes", emails=True)
+    lejano = next(p for p in res["places"] if p["name"] == "Café Lejano")
+    assert lejano["emails"] == ["hola@cafelejano.mx"] and lejano["instagram"] == "https://instagram.com/cafelejano"
+    assert lejano["whatsapp"] == "+524490000000" and lejano["phone_e164"] == "+524490000000"
+    assert res["social_found"] == 1 and res["whatsapp_found"] == 1
+
+
+class _FakeContext:
+    async def route(self, *a, **k):
+        pass
+
+    async def new_page(self):
+        return object()
+
+    async def close(self):
+        pass
+
+
+class _FakeBrowser:
+    async def new_context(self, **k):
+        return _FakeContext()
+
+
+async def test_gmaps_resume_after_block(monkeypatch):
+    """Si Google bloquea a media búsqueda, --resume sigue con las zonas pendientes sin repetir las hechas."""
+    calls, block = [], {"on": True}
+
+    async def fake_browser(self):
+        return _FakeBrowser()
+
+    async def fake_search(self, page, q, box, hl, center, deadline):
+        s, w, n, e = box
+        calls.append(box)
+        big = n - s > 0.2                       # la zona inicial; sus cuartos miden 0.125°
+        if not big and block["on"]:
+            return {"blocked": "Google mostró su verificación anti-bots"}
+        lat, lon = (s + n) / 2, (w + e) / 2
+        pts = [{"name": f"P{s}{w}-{i}", "lat": lat + i * 1e-5, "lon": lon, "id": f"gmaps:{s},{w},{n}-{i}"}
+               for i in range(100 if big else 3)]
+        return {"places": pts, "full": big}
+
+    monkeypatch.setattr(Scraper, "_get_browser", fake_browser)
+    monkeypatch.setattr(Scraper, "_gmaps_search", fake_search)
+    box = "21.70,-102.40,21.95,-102.15"            # ~26 km: se divide en 4
+    async with Scraper(cache_ttl=0) as s:
+        first = await s.places("oxxo", bbox=box, provider="gmaps", limit=5000)
+        assert first["blocked"] and first["partial"] and "--resume" in first["warning"]
+        assert first["results_total"] == 100 and len(calls) == 5      # 1 + 4 (las 4 bloqueadas)
+        block["on"] = False
+        calls.clear()
+        again = await s.places("oxxo", bbox=box, provider="gmaps", limit=5000, resume=True)
+    assert again["resumed"] and not again.get("partial") and len(calls) == 4   # solo las 4 pendientes
+    assert again["searches"] == 9, again
+    assert again["results_total"] == 112, again.get("warning")
+    async with Scraper(cache_ttl=0) as s:                         # terminado: ya no hay punto de control
+        calls.clear()
+        block["on"] = False
+        await s.places("oxxo", bbox=box, provider="gmaps", limit=5000, resume=True)
+    assert len(calls) == 1 + 4
+
+
+@respx.mock
+def test_cli_places_compare_and_multiple_outputs(tmp_path, capsys):
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    respx.post(OVERPASS).respond(200, json=ELEMENTS, headers=JSON)
+    prev = tmp_path / "antes.csv"
+    scraper.write_places_file([{"name": "Café Lejano", "id": "osm:node/1", "lat": 21.881, "lon": -102.29},
+                               {"name": "Café Desaparecido", "id": "osm:node/99", "lat": 21.7, "lon": -102.1}], str(prev))
+    xlsx, mapa = tmp_path / "hoy.xlsx", tmp_path / "hoy.html"
+    code = cli.main(["places", "cafe", "--near", "Ags", "--no-cache", "--compare", str(prev),
+                     "--out", str(xlsx), "--out", str(mapa)])
+    res = json.loads(capsys.readouterr().out)
+    assert code == 0 and res["saved_to"] == [str(xlsx.resolve()), str(mapa.resolve())]
+    assert res["compare"]["gone"] == 1 and res["compare"]["new"] == res["results_total"] - 1
+    assert [g["name"] for g in res["gone"]] == ["Café Desaparecido"] and list(res)[-1] == "gone"
+    assert "Café Desaparecido" in mapa.read_text(encoding="utf-8")       # los que ya no aparecen van al final
+    bad = cli.main(["places", "cafe", "--near", "Ags", "--compare", str(tmp_path / "no-existe.csv")])
+    assert bad == 1 and "No se pudo leer" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_csv_keeps_all_ids_for_compare(tmp_path):
+    merged = [{"name": "Pérez Abogados", "id": "gmaps:1", "ids": ["gmaps:1", "denue:7"], "lat": 21.8, "lon": -102.3,
+               "sources": ["gmaps", "denue"]}]
+    loaded = scraper.load_places_file(scraper.write_places_file(merged, str(tmp_path / "a.csv")))
+    assert loaded[0]["id"] == "gmaps:1" and loaded[0]["ids"] == ["gmaps:1", "denue:7"]
+    now = [{"name": "PEREZ Y ASOCIADOS", "id": "denue:7", "lat": 21.9, "lon": -102.5}]    # solo el id coincide
+    assert scraper.compare_places(now, loaded) == [] and now[0]["change"] == "sin cambio"
+
+
+def test_social_ignores_template_and_post_links():
+    h = "".join(f'<a href="{u}">x</a>' for u in (
+        "https://instagram.com/explore/tags/wordcamp", "https://twitter.com/wordpress",
+        "https://youtube.com/watch?v=1", "https://www.facebook.com/photo.php?fbid=1",
+        "https://www.linkedin.com/feed/", "https://instagram.com/p/Cx1/"))
+    assert scraper.extract_social(h, "https://a.mx") == {}
+    h = ('<a href="https://youtube.com/@Canal/shorts">y</a><a href="https://instagram.com/desp.x/">i</a>'
+         '<a href="https://www.linkedin.com/company/acme/about">l</a>'
+         '<a href="https://www.facebook.com/pages/Facto-et-Jure/145">f</a>')
+    assert scraper.extract_social(h, "https://a.mx") == {
+        "youtube": "https://youtube.com/@Canal", "instagram": "https://instagram.com/desp.x",
+        "linkedin": "https://linkedin.com/company/acme", "facebook": "https://facebook.com/pages/Facto-et-Jure/145"}

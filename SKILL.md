@@ -283,7 +283,10 @@ python cli.py places abogados --estado Aguascalientes --provider todas --limit 1
 Devuelve `places`, cada uno con `position`, `name`, `category`, `address`, `phone`, `website`,
 `emails`, `opening_hours`, `lat`, `lon`, `distance_m` (desde el centro de `--near`), `maps_url` e
 `id`. Con Google también `rating`, `reviews` y `status` (p. ej. `CLOSED_PERMANENTLY`); con el
-DENUE, `legal_name` (razón social) y `staff` (personal ocupado).
+DENUE, `legal_name` (razón social), `scian` (clase de actividad) y `staff` (personal ocupado). En
+México se añaden `phone_e164` (teléfono en formato internacional, `+524491234567`, útil para
+WhatsApp o un CRM), `colonia`, `cp` y `municipio` cuando se pueden leer. Si la "web" de un negocio
+es su página de Facebook o Instagram, va en la columna `facebook`/`instagram` y no en `website`.
 
 | Bandera | Por defecto | Para qué |
 |---|---|---|
@@ -294,8 +297,10 @@ DENUE, `legal_name` (razón social) y `staff` (personal ocupado).
 | `--bbox` | — | Rectángulo `minLat,minLon,maxLat,maxLon` en lugar de `--near`/`--radius` |
 | `--tag clave=valor` | — | Categoría exacta de OpenStreetMap (repetible), p. ej. `amenity=dentist`, `shop=car_repair` |
 | `--limit N` | 20 | Máximo de lugares (OSM hasta 200, Google API hasta 60, DENUE y `todas` hasta 10000, `gmaps` hasta 5000) |
-| `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados; respeta robots.txt, sin navegador |
-| `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel) o `.jsonl`; responde `saved_to` |
+| `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados, sus redes (`facebook`, `instagram`; TikTok, X, LinkedIn y YouTube en `social`) y su `whatsapp` (de los enlaces wa.me); respeta robots.txt, sin navegador. Responde `emails_found`, `social_found` y `whatsapp_found` |
+| `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel), `.jsonl`, `.xlsx` (Excel con encabezado fijo y filtros) o `.html` (mapa con un punto por negocio, color según la fuente y ficha al hacer clic; necesita internet para verse). Repetible: `--out lista.xlsx --out mapa.html`. Responde `saved_to` |
+| `--compare anterior.csv` | — | Compara con una lista guardada antes con `--out` (.csv o .jsonl): cada lugar trae `change` (`nuevo` o `sin cambio`), `compare` resume los conteos y `gone` lista los que ya no aparecen (en los archivos van al final con `change: "ya no aparece"`) |
+| `--resume` | no | Continúa un recorrido de Google Maps que se cortó por el tope de tiempo o por un bloqueo, sin repetir las zonas ya leídas (se guarda una semana) |
 | `--provider` | auto | `osm`, `denue`, `google`, `gmaps` (Google Maps con navegador) o `todas` |
 | `--details` | no | Con `gmaps`/`todas`: abre la ficha de cada lugar de Google Maps para la dirección completa (más lento) |
 | `--max-time S` | 1200 | Con `gmaps`/`todas`: tiempo máximo para Google Maps (2400 con `--estado`); al pasarlo devuelve lo reunido con `partial: true` |
@@ -374,7 +379,12 @@ Ten en cuenta:
 - Los términos de Google no permiten leer Maps de forma automatizada; el usuario decidió usarlo.
   Si Google muestra su verificación de «tráfico inusual», la respuesta trae `blocked: true` y lo
   reunido hasta ese momento. **No intentes saltarte esa verificación**: díselo al usuario y que
-  espere antes de repetir.
+  espere antes de repetir. Después, el mismo comando con `--resume` sigue donde se quedó.
+- Si la respuesta trae `partial: true` por el tope de tiempo, también se puede seguir con `--resume`
+  (y, si hace falta, más `--max-time`).
+- Al comparar con `--compare`, usa las mismas fuentes que la lista anterior: si antes fue `todas` y
+  ahora solo `denue`, los de Google saldrán como «ya no aparece» (la respuesta lo avisa). Una
+  búsqueda parcial también produce falsos «ya no aparece».
 - Ninguna fuente tiene literalmente todos los negocios: los que no están registrados ni aparecen
   en Google tampoco saldrán. Dilo si el usuario espera una lista exhaustiva.
 

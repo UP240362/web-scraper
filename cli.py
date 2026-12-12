@@ -25,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from scraper import (DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, MAX_PLACES_ALL, MAX_PLACES_DENUE, MAX_PLACES_OSM, MAX_PLACES_RADIUS,  # noqa: E402
-                     MAX_SEARCH_RESULTS, MAX_SEARCH_SCRAPE, PLACES_PROVIDERS, SEARCH_PROVIDERS, Scraper,
+                     MAX_SEARCH_RESULTS, MAX_SEARCH_SCRAPE, PLACES_OUT_EXTS, PLACES_PROVIDERS, SEARCH_PROVIDERS, Scraper,
                      accept_language, local_path, paginate, parse_actions, parse_bbox, parse_osm_tag,
                      parse_since, write_places_file)
 
@@ -126,8 +126,14 @@ def _checked(fn):
 
 
 def _out_file(value: str) -> str:
+    if Path(value).suffix.lower() not in PLACES_OUT_EXTS:
+        raise argparse.ArgumentTypeError("debe terminar en .csv, .jsonl, .xlsx (Excel) o .html (mapa)")
+    return value
+
+
+def _prev_file(value: str) -> str:
     if Path(value).suffix.lower() not in (".csv", ".jsonl"):
-        raise argparse.ArgumentTypeError("debe terminar en .csv o .jsonl")
+        raise argparse.ArgumentTypeError("debe ser un .csv o .jsonl guardado antes con --out")
     return value
 
 
@@ -256,7 +262,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Con gmaps/todas: segundos máximos para Google Maps (1200 por defecto; 2400 con --estado)")
     pl.add_argument("--emails", action="store_true",
                     help="Visita la web de cada negocio (y hasta 3 páginas de contacto) para buscar correos publicados")
-    pl.add_argument("--out", type=_out_file, default=None, help="Guarda los lugares en un archivo .csv o .jsonl")
+    pl.add_argument("--out", type=_out_file, action="append", default=None,
+                    help="Guarda los lugares en .csv, .jsonl, .xlsx (Excel) o .html (mapa); repetible")
+    pl.add_argument("--compare", type=_prev_file, default=None,
+                    help="Lista anterior (.csv o .jsonl de --out): marca los nuevos y añade los que ya no aparecen")
+    pl.add_argument("--resume", action="store_true",
+                    help="Continúa un recorrido de Google Maps que se cortó (tope de tiempo o bloqueo)")
     return p
 
 
@@ -310,13 +321,25 @@ async def run(args) -> dict:
                 radius_m=args.radius, bbox=args.bbox, tags=args.tag, emails=args.emails,
                 use_cache=not args.no_cache, area=args.area, details=args.details, max_time=args.max_time,
                 estado=args.estado, keep_all=args.keep_all, synonyms=not args.no_synonyms,
+                resume=args.resume, compare=args.compare,
             )
             if res.get("success") and args.out:
-                try:
-                    res["saved_to"] = write_places_file(res["places"], args.out)
-                except (OSError, ValueError) as e:
-                    res["save_error"] = f"No se pudo guardar {args.out}: {e}"
-                res = {k: v for k, v in res.items() if k != "places"} | {"places": res["places"]}
+                where = res.get("estado") or res.get("area") or res.get("near") or ""
+                title = " ".join(args.query) + (f" — {where}" if where else "")
+                rows = res["places"] + res.get("gone", [])      # los que ya no aparecen, al final
+                saved, errors = [], []
+                for out in args.out:
+                    try:
+                        saved.append(write_places_file(rows, out, title=title, provider=res.get("provider")))
+                    except (OSError, ValueError) as e:
+                        errors.append(f"No se pudo guardar {out}: {e}")
+                if saved:
+                    res["saved_to"] = saved[0] if len(saved) == 1 else saved
+                if errors:
+                    res["save_error"] = " ".join(errors)
+            if res.get("success"):
+                res = {k: v for k, v in res.items() if k not in ("places", "gone")} | {
+                    "places": res["places"], **({"gone": res["gone"]} if "gone" in res else {})}
             return res
         if args.command == "map":
             return await s.map(args.url, search=args.search, limit=args.limit,

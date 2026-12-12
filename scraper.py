@@ -41,7 +41,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 import trafilatura
@@ -1337,14 +1337,16 @@ OVERPASS_TIMEOUT = 60           # segundos que se le dan al servidor para la con
 GOOGLE_PLACES_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
 OSM_ATTRIBUTION = "© Colaboradores de OpenStreetMap, datos bajo licencia ODbL (openstreetmap.org/copyright)"
 # Las políticas de uso de Nominatim y Overpass piden un User-Agent que identifique a la aplicación
-TOOL_USER_AGENT = "web-scraper/0.10 (+https://github.com/UP240362/web-scraper)"
+TOOL_USER_AGENT = "web-scraper/0.11 (+https://github.com/UP240362/web-scraper)"
 GOOGLE_FIELDS = ("id", "displayName", "formattedAddress", "location", "types", "primaryTypeDisplayName",
                  "nationalPhoneNumber", "internationalPhoneNumber", "websiteUri", "rating",
                  "userRatingCount", "regularOpeningHours.weekdayDescriptions", "googleMapsUri",
                  "businessStatus")
-PLACES_CSV_COLUMNS = ("position", "name", "category", "address", "phone", "website", "emails",
+PLACES_CSV_COLUMNS = ("position", "name", "category", "address", "colonia", "cp", "municipio", "phone",
+                      "phone_e164", "whatsapp", "website", "emails", "facebook", "instagram", "social",
                       "opening_hours", "rating", "reviews", "lat", "lon", "distance_m", "maps_url",
-                      "status", "legal_name", "scian", "sources", "relevant", "id")
+                      "status", "legal_name", "scian", "sources", "relevant", "change", "id")
+CHECKPOINT_MAX_AGE = 7 * 86400  # un recorrido de Google Maps interrumpido se puede continuar durante una semana
 _POI_KEYS = ("amenity", "shop", "tourism", "office", "leisure", "healthcare", "craft", "club")
 
 
@@ -1470,6 +1472,7 @@ def parse_denue(items, center: tuple[float, float] | None = None) -> list[dict]:
                                         _denue_text(d.get("Ubicacion")).title()) if x)
         email = _valid_email(_denue_text(d.get("Correo_e")))
         site = _denue_text(d.get("Sitio_internet")).lower()
+        ubic = [x.strip() for x in _denue_text(d.get("Ubicacion")).split(",") if x.strip()]
         p = {
             "name": _denue_text(d.get("Nombre")),
             "legal_name": _denue_text(d.get("Razon_social")),
@@ -1478,6 +1481,9 @@ def parse_denue(items, center: tuple[float, float] | None = None) -> list[dict]:
             "phone": _denue_text(d.get("Telefono")),
             "website": _web(site) if site and "." in site else None,
             "emails": [email] if email else [],
+            "colonia": colonia,
+            "cp": cp,
+            "municipio": ubic[-2].title() if len(ubic) >= 2 else "",
             "staff": _denue_text(d.get("Estrato")),
             "scian": _denue_text(d.get("CLASE_ACTIVIDAD_ID")),
             "lat": lat, "lon": lon,
@@ -1527,6 +1533,10 @@ _GM_FEATURE_ID = re.compile(r"!1s(0x[0-9a-f]+:0x[0-9a-f]+)")
 _GM_RATING = re.compile(r"^(\d[.,]\d)\s*\(([\d.,\s]+)\)$")
 _GM_PHONE = re.compile(r"^\+?\d[\d\s().-]{6,}\d$")
 _GM_STATUS = re.compile(r"^(abierto|cerrado|abre |cierra|open|closed|opens|closes|temporarily|permanently)", re.I)
+_GM_STREET = re.compile(
+    r"^(av|avenida|calle|c|blvd|boulevard|bulevar|carr|carretera|calz|calzada|priv|privada|prol|"
+    r"prolongaci[oó]n|paseo|andador|circuito|retorno|cda|cerrada|camino|km|perif[eé]rico|libramiento|eje)"
+    r"(\.|\s)", re.I)
 _GM_SKIP = {"no hay reseñas", "no reviews", "sin reseñas", "sitio web", "cómo llegar", "website", "directions", "patrocinado", "sponsored", "pedir en línea",
             "reservar", "order online", "reserve a table", "llamar", "call"}
 
@@ -1571,9 +1581,14 @@ def parse_gmaps_card(name: str, text: str, href: str, website: str | None = None
         if rest and cat_line is None:
             cat_line = rest
     if cat_line:
-        p["category"] = cat_line[0]
-        if len(cat_line) > 1:
+        first = cat_line[0]
+        # sin categoría, Google pone la dirección en su lugar ("Av. Las Américas 401")
+        if _GM_STREET.match(first) or (len(cat_line) == 1 and re.search(r"\b\d+[A-Za-z]?$|#\s*\d", first)):
             p["address"] = cat_line[-1]
+        else:
+            p["category"] = first
+            if len(cat_line) > 1:
+                p["address"] = cat_line[-1]
     web = _web(website) if website and "google." not in urlparse(website).netloc else None
     if web:
         p["website"] = web
@@ -2093,26 +2108,468 @@ def contact_links(html: str, base_url: str, limit: int = MAX_EMAIL_PAGES - 1) ->
     return [u for _, _, u in sorted(scored)[:limit]]
 
 
-def write_places_file(places: list[dict], path: str) -> str:
-    """Guarda los lugares en .csv (UTF-8 con BOM, para Excel) o .jsonl. Devuelve la ruta absoluta."""
+_SOCIAL_HOSTS = (("facebook", ("facebook.com", "fb.com", "fb.me")), ("instagram", ("instagram.com",)),
+                 ("tiktok", ("tiktok.com",)), ("x", ("twitter.com", "x.com")), ("linkedin", ("linkedin.com",)),
+                 ("youtube", ("youtube.com", "youtu.be")))
+_SOCIAL_SKIP = re.compile(r"^/(sharer|share|intent|dialog|plugins|tr|login|hashtag|search|embed|home\.php|"
+                          r"policies|privacy|legal|help|about)\b", re.I)
+# Segmentos que no son perfiles y cuentas de las plataformas que traen las plantillas de sitios web
+_SOCIAL_RESERVED = {"explore", "p", "reel", "reels", "stories", "accounts", "intent", "share", "i", "home",
+                    "hashtag", "search", "tag", "tags", "watch", "embed", "events", "photo", "photos", "video",
+                    "videos", "sharer", "dialog", "plugins", "tr", "login", "signup", "help", "about", "legal",
+                    "privacy", "policies", "settings", "music", "discover", "feed", "jobs", "notifications"}
+_SOCIAL_PLATFORM_ACCOUNTS = {"wordpress", "wix", "squarespace", "godaddy", "elementor", "shopify", "hostgator",
+                             "envato", "themeforest", "joomla", "weebly", "webflow", "hostinger", "jimdo",
+                             "facebook", "instagram", "twitter", "youtube", "tiktok", "linkedin", "meta"}
+_WA_HOSTS = ("wa.me", "api.whatsapp.com", "web.whatsapp.com", "whatsapp.com", "wa.link")
+
+
+def _host(url: str) -> str:
+    h = (urlparse(url).hostname or "").lower()
+    for pre in ("www.", "m.", "mobile.", "web.", "es-la.", "es.", "mx."):
+        if h.startswith(pre) and h.count(".") > 1:
+            h = h[len(pre):]
+    return h
+
+
+def social_network(url: str | None) -> str | None:
+    """"facebook", "instagram", "tiktok", "x", "linkedin" o "youtube" si la URL es de esa red."""
+    h = _host(url or "")
+    for name, hosts in _SOCIAL_HOSTS:
+        if any(h == d or h.endswith("." + d) for d in hosts):
+            return name
+    return None
+
+
+def whatsapp_number(url: str | None) -> str | None:
+    """Número de un enlace de WhatsApp (wa.me/52449..., api.whatsapp.com/send?phone=...) como +52449..."""
+    u = urlparse(url or "")
+    if _host(url or "") not in _WA_HOSTS:
+        return None
+    raw = parse_qs(u.query).get("phone", [""])[0] or u.path.strip("/").split("/")[0]
+    digits = re.sub(r"\D", "", unquote(raw))
+    if len(digits) == 10:          # número mexicano sin lada internacional
+        digits = "52" + digits
+    if len(digits) == 13 and digits.startswith("521"):
+        digits = "52" + digits[3:]
+    return "+" + digits if 10 <= len(digits) <= 15 else None
+
+
+def extract_social(html: str, base_url: str) -> dict:
+    """Perfiles en redes sociales y WhatsApp enlazados en una página: {"facebook": url, ..., "whatsapp": "+52..."}.
+    Se ignoran los botones de compartir y las páginas genéricas de cada red."""
+    out: dict = {}
+    for a in _soup(html).find_all("a", href=True):
+        href = urljoin(base_url, a["href"].strip())
+        if not href.lower().startswith(("http://", "https://")):
+            continue
+        if (wa := whatsapp_number(href)):
+            out.setdefault("whatsapp", wa)
+            continue
+        net = social_network(href)
+        u = urlparse(href)
+        if not net or net in out or _SOCIAL_SKIP.match(u.path):
+            continue
+        if (path := _social_profile_path(net, u)):
+            out[net] = f"https://{_host(href) if net != 'youtube' else 'youtube.com'}{path}"
+    return out
+
+
+def _social_profile_path(net: str, u) -> str | None:
+    """Ruta del perfil (no de una publicación, video o etiqueta), o None."""
+    segs = [x for x in u.path.split("/") if x]
+    if not segs:
+        return None
+    first = segs[0].lower()
+    if net == "facebook":
+        if first == "profile.php":
+            pid = parse_qs(u.query).get("id", [""])[0]
+            return f"/profile.php?id={pid}" if pid.isdigit() else None
+        if first in ("pages", "groups", "people") and len(segs) >= 2:
+            return "/" + "/".join(segs[:3])
+    elif net == "youtube":
+        if first.startswith("@"):
+            return "/" + segs[0]
+        if first in ("c", "channel", "user") and len(segs) >= 2:
+            return f"/{first}/{segs[1]}"
+        return None
+    elif net == "linkedin":
+        return f"/{first}/{segs[1]}" if first in ("company", "in", "school") and len(segs) >= 2 else None
+    if first in _SOCIAL_RESERVED or first.lstrip("@") in _SOCIAL_PLATFORM_ACCOUNTS or "." in first.strip("."):
+        return None if not (net == "instagram" and "." in first) else "/" + segs[0]
+    return "/" + segs[0]
+
+
+def set_social(p: dict, found: dict) -> None:
+    """Pone las redes en el lugar: facebook, instagram y whatsapp en su columna; las demás en social."""
+    for k, v in found.items():
+        if k in ("facebook", "instagram", "whatsapp"):
+            p.setdefault(k, v)
+        elif v not in (p.get("social") or []):
+            p["social"] = [*(p.get("social") or []), v]
+
+
+def mx_phone(phone: str | None) -> str | None:
+    """Primer teléfono mexicano de un texto en formato internacional: "449 123 4567" -> "+524491234567"."""
+    first = re.split(r"[,;/]|\sy\s|\so\s|\bext\b|\bx\b", phone or "", maxsplit=1)[0]
+    d = re.sub(r"\D", "", first)
+    if d.startswith("00"):
+        d = d[2:]
+    if len(d) == 13 and d.startswith("521"):
+        d = "52" + d[3:]
+    if len(d) == 13 and d[:3] in ("044", "045"):
+        d = "52" + d[3:]
+    if len(d) == 12 and d.startswith("52"):
+        return "+" + d
+    if len(d) == 10:
+        return "+52" + d
+    return None
+
+
+_ADDR_CP = re.compile(r"(?:C\.?\s?P\.?\s*)?\b(\d{5})\b")
+_ADDR_COLONIA = re.compile(r"\b(?:Col\.?|Colonia|Fracc\.?|Fraccionamiento|Barrio|Bo\.|Residencial|Unidad Hab\.?)"
+                           r"\s+([^,]+)", re.I)
+_ADDR_CITY = re.compile(r"\b\d{5}\s+([^,\d][^,]*)")
+
+
+def address_parts(address: str | None) -> dict:
+    """Colonia, código postal y municipio que se puedan leer de una dirección mexicana."""
+    a = address or ""
+    out = {}
+    if (m := _ADDR_COLONIA.search(a)):
+        out["colonia"] = " ".join(m.group(1).split()).strip(" .")
+    if (m := _ADDR_CP.search(a)):
+        out["cp"] = m.group(1)
+    if (m := _ADDR_CITY.search(a)):
+        out["municipio"] = " ".join(m.group(1).split()).strip(" .")
+    return out
+
+
+def tidy_place(p: dict) -> dict:
+    """Completa campos ordenados: teléfono +52, colonia, CP y municipio desde la dirección, y pasa a su
+    columna una "web" que en realidad es una red social (muchos negocios solo tienen Facebook)."""
+    web = p.get("website")
+    if web and (net := social_network(web)):
+        set_social(p, {net: web})
+        p.pop("website", None)
+    if web and (wa := whatsapp_number(web)):
+        p.setdefault("whatsapp", wa)
+        p.pop("website", None)
+    if p.get("lat") is not None and in_mexico(p["lat"], p["lon"]):
+        if p.get("phone") and (e164 := mx_phone(p["phone"])):
+            p["phone_e164"] = e164
+        for k, v in address_parts(p.get("address")).items():
+            if not p.get(k):
+                p[k] = v
+    return p
+
+
+# --------------------------------------------------------------- recorridos interrumpidos
+
+def _checkpoint_path(key: str) -> Path:
+    return CACHE_DIR / "checkpoints" / (hashlib.sha1(key.encode()).hexdigest()[:24] + ".json")
+
+
+def load_checkpoint(key: str) -> dict | None:
+    path = _checkpoint_path(key)
+    try:
+        if time.time() - path.stat().st_mtime > CHECKPOINT_MAX_AGE:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("key") == key else None
+
+
+def save_checkpoint(key: str, data: dict) -> None:
+    path = _checkpoint_path(key)
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**data, "key": key}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def drop_checkpoint(key: str) -> None:
+    with contextlib.suppress(OSError):
+        _checkpoint_path(key).unlink()
+
+
+# --------------------------------------------------------------- comparar con una lista anterior
+
+def load_places_file(path: str) -> list[dict]:
+    """Lee una lista guardada antes con --out (.csv o .jsonl)."""
     import csv
 
     p = Path(path)
     ext = p.suffix.lower()
-    if ext not in (".csv", ".jsonl"):
-        raise ValueError("--out debe terminar en .csv o .jsonl")
+    if ext == ".jsonl":
+        rows = [json.loads(line) for line in p.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    elif ext == ".csv":
+        with p.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    else:
+        raise ValueError("--compare debe ser un .csv o .jsonl guardado antes con --out")
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        try:
+            r["lat"], r["lon"] = float(r.get("lat")), float(r.get("lon"))
+        except (TypeError, ValueError):
+            r["lat"] = r["lon"] = None
+        for k in ("sources", "emails", "social", "other_names"):        # listas guardadas como "a; b"
+            if isinstance(r.get(k), str):
+                r[k] = [x.strip() for x in r[k].split(";") if x.strip()]
+        if isinstance(r.get("id"), str) and ";" in r["id"]:       # varias fuentes: todos sus ids
+            r["ids"] = [x.strip() for x in r["id"].split(";") if x.strip()]
+            r["id"] = r["ids"][0]
+        out.append(r)
+    return out
+
+
+def compare_places(current: list[dict], previous: list[dict]) -> list[dict]:
+    """Marca cada lugar actual con change="nuevo" o "sin cambio" según aparezca en la lista anterior
+    (mismo id o mismo negocio según same_place). Devuelve los anteriores que ya no aparecen."""
+    prev_ids: dict[str, int] = {}
+    grid: dict[tuple[int, int], list[int]] = {}
+    for i, q in enumerate(previous):
+        for pid in [q.get("id"), *(q.get("ids") or [])]:
+            if pid:
+                prev_ids[str(pid)] = i
+        if q.get("lat") is not None:
+            grid.setdefault((int(q["lat"] // 0.005), int(q["lon"] // 0.005)), []).append(i)
+    matched: set[int] = set()
+    for p in current:
+        hit = next((prev_ids[i] for i in [p.get("id"), *(p.get("ids") or [])] if i and i in prev_ids), None)
+        if hit is None and p.get("lat") is not None:
+            ci, cj = int(p["lat"] // 0.005), int(p["lon"] // 0.005)
+            hit = next((i for di in (-1, 0, 1) for dj in (-1, 0, 1) for i in grid.get((ci + di, cj + dj), ())
+                        if i not in matched and same_place(previous[i], p)), None)
+        if hit is None:
+            p["change"] = "nuevo"
+        else:
+            p["change"] = "sin cambio"
+            matched.add(hit)
+    return [{**q, "change": "ya no aparece"} for i, q in enumerate(previous) if i not in matched]
+
+
+# --------------------------------------------------------------- archivos de salida
+
+def _cell(v) -> str:
+    return "; ".join(str(x) for x in v) if isinstance(v, list) else ("" if v is None else v)
+
+
+def _csv_safe(v):
+    """Evita que Excel ejecute como fórmula un nombre que empieza con = o @ (o +/- sin ser número)."""
+    if isinstance(v, str) and v and (v[0] in "=@\t\r" or (v[0] in "+-" and not re.match(r"^[+-][\d\s().]+$", v))):
+        return "'" + v
+    return v
+
+
+_XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _xlsx_col(n: int) -> str:
+    s = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _write_xlsx(places: list[dict], path: Path, columns: tuple[str, ...]) -> None:
+    """Excel mínimo (sin dependencias): una hoja, encabezado en negritas, fila fija y autofiltro."""
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    def cell(ref, v, style=0):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            text = escape(_XML_BAD.sub("", str(_cell(v)))[:32767])
+            return (f'<c r="{ref}" t="inlineStr"{f" s={chr(34)}{style}{chr(34)}" if style else ""}>'
+                    f'<is><t xml:space="preserve">{text}</t></is></c>')
+        return f'<c r="{ref}"><v>{v}</v></c>'
+
+    rows = ["<row r=\"1\">" + "".join(cell(f"{_xlsx_col(j + 1)}1", c, 1) for j, c in enumerate(columns)) + "</row>"]
+    for i, pl in enumerate(places, start=2):
+        rows.append(f'<row r="{i}">' + "".join(
+            cell(f"{_xlsx_col(j + 1)}{i}", pl.get(c)) for j, c in enumerate(columns) if pl.get(c) not in (None, "", []))
+            + "</row>")
+    widths = {"name": 40, "category": 28, "address": 50, "colonia": 24, "municipio": 18, "website": 32,
+              "emails": 32, "facebook": 32, "instagram": 32, "social": 32, "maps_url": 30, "opening_hours": 30,
+              "legal_name": 30, "phone": 16, "phone_e164": 16, "whatsapp": 16, "sources": 14, "change": 14}
+    cols = "".join(f'<col min="{j + 1}" max="{j + 1}" width="{widths.get(c, 11)}" customWidth="1"/>'
+                   for j, c in enumerate(columns))
+    last = f"{_xlsx_col(len(columns))}{len(places) + 1}"
+    sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+             '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
+             'state="frozen"/></sheetView></sheetViews>'
+             f'<cols>{cols}</cols><sheetData>{"".join(rows)}</sheetData><autoFilter ref="A1:{last}"/></worksheet>')
+    ns = "http://schemas.openxmlformats.org"
+    files = {
+        "[Content_Types].xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Types xmlns="{ns}/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/styles.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'),
+        "_rels/.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{ns}/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{ns}/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>'),
+        "xl/workbook.xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<workbook xmlns="{ns}/spreadsheetml/2006/main" xmlns:r="{ns}/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Lugares" sheetId="1" r:id="rId1"/></sheets>'
+            '<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'
+            f'Lugares!$A$1:${_xlsx_col(len(columns))}${len(places) + 1}</definedName></definedNames></workbook>'),
+        "xl/_rels/workbook.xml.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{ns}/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{ns}/officeDocument/2006/relationships/worksheet" '
+            'Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{ns}/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+            '</Relationships>'),
+        "xl/styles.xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<styleSheet xmlns="{ns}/spreadsheetml/2006/main">'
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+            '<fill><patternFill patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            '</styleSheet>'),
+        "xl/worksheets/sheet1.xml": sheet,
+    }
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+
+
+_MAP_HTML = """<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+ integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+ integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>html,body,#map{height:100%;margin:0;font:14px system-ui,sans-serif}
+#box{position:absolute;z-index:1000;top:10px;right:10px;background:#fff;padding:8px 10px;border-radius:6px;
+box-shadow:0 1px 4px #0004;max-width:260px}#box h1{font-size:15px;margin:0 0 6px}
+.k{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+.popup b{font-size:14px}.popup div{margin-top:2px}</style></head>
+<body><div id="map"></div><div id="box"><h1 id="t"></h1><div id="legend"></div></div>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D = JSON.parse(document.getElementById('data').textContent);
+document.getElementById('t').textContent = D.title;
+const COLORS = {both: '#1a9850', gmaps: '#d73027', denue: '#4575b4', other: '#f39c12', nuevo: '#8e44ad'};
+const LABELS = {both: 'Google Maps y DENUE', gmaps: 'Solo Google Maps', denue: 'Solo DENUE', other: 'Otra fuente',
+                nuevo: 'Nuevo desde la lista anterior'};
+function kind(p) {
+  if (p.change === 'nuevo') return 'nuevo';
+  const s = [].concat(p.sources || [D.provider]);
+  if (s.includes('gmaps') && s.includes('denue')) return 'both';
+  if (s.includes('gmaps') || s.includes('google')) return 'gmaps';
+  if (s.includes('denue')) return 'denue';
+  return 'other';
+}
+const OK = typeof L !== 'undefined';
+const map = OK ? L.map('map', {preferCanvas: true}) : null;
+if (!OK) document.getElementById('map').textContent =
+  'No se pudo cargar el mapa: necesita conexión a internet (Leaflet y los mosaicos de OpenStreetMap).';
+if (OK) L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(map);
+function line(parent, text, href) {
+  if (!text) return;
+  const d = document.createElement('div');
+  if (href && /^https?:\\/\\//i.test(href)) {
+    const a = document.createElement('a'); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    a.textContent = text; d.appendChild(a);
+  } else d.textContent = text;
+  parent.appendChild(d);
+}
+const counts = {}, pts = [];
+for (const p of D.places) {
+  if (typeof p.lat !== 'number' || typeof p.lon !== 'number') continue;
+  const k = kind(p); counts[k] = (counts[k] || 0) + 1; pts.push([p.lat, p.lon]);
+  if (!OK) continue;
+  const el = document.createElement('div'); el.className = 'popup';
+  const b = document.createElement('b'); b.textContent = p.name || ''; el.appendChild(b);
+  line(el, p.category); line(el, p.address); line(el, p.phone);
+  line(el, p.whatsapp ? 'WhatsApp ' + p.whatsapp : '', p.whatsapp ? 'https://wa.me/' + p.whatsapp.replace(/\\D/g, '') : '');
+  line(el, p.website, p.website); line(el, [].concat(p.emails || []).join(', '));
+  line(el, p.facebook ? 'Facebook' : '', p.facebook); line(el, p.instagram ? 'Instagram' : '', p.instagram);
+  line(el, 'Ver en el mapa', p.maps_url);
+  line(el, 'Fuentes: ' + [].concat(p.sources || [D.provider]).join(', '));
+  L.circleMarker([p.lat, p.lon], {radius: 6, weight: 1, color: '#fff', fillColor: COLORS[k], fillOpacity: .9})
+    .bindPopup(el).addTo(map);
+}
+if (OK) { if (pts.length) map.fitBounds(pts, {padding: [20, 20]}); else map.setView([23.6, -102.5], 5); }
+const lg = document.getElementById('legend');
+for (const k of Object.keys(LABELS)) if (counts[k]) {
+  const d = document.createElement('div'), s = document.createElement('span');
+  s.className = 'k'; s.style.background = COLORS[k]; d.appendChild(s);
+  d.appendChild(document.createTextNode(LABELS[k] + ': ' + counts[k])); lg.appendChild(d);
+}
+</script></body></html>
+"""
+
+
+def _write_map(places: list[dict], path: Path, title: str, provider: str | None) -> None:
+    """Mapa HTML con Leaflet: un punto por lugar, con color según la fuente y ficha al hacer clic.
+    Los datos van como JSON y se pintan con textContent (sin HTML de terceros)."""
+    keep = ("name", "category", "address", "phone", "whatsapp", "website", "emails", "facebook", "instagram",
+            "maps_url", "sources", "lat", "lon", "change")
+    data = {"title": title, "provider": provider,
+            "places": [{k: pl[k] for k in keep if pl.get(k) not in (None, "", [])} for pl in places]}
+    blob = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    from html import escape as _esc
+    head, tail = _MAP_HTML.split("__DATA__")
+    path.write_text(head.replace("__TITLE__", _esc(title)) + blob + tail, encoding="utf-8")
+
+
+PLACES_OUT_EXTS = (".csv", ".jsonl", ".xlsx", ".html")
+
+
+def write_places_file(places: list[dict], path: str, title: str = "Lugares", provider: str | None = None) -> str:
+    """Guarda los lugares en .csv (UTF-8 con BOM, para Excel), .jsonl, .xlsx (Excel) o .html (mapa).
+    Devuelve la ruta absoluta."""
+    import csv
+
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext not in PLACES_OUT_EXTS:
+        raise ValueError("--out debe terminar en .csv, .jsonl, .xlsx o .html")
     p.parent.mkdir(parents=True, exist_ok=True)
+    columns = tuple(c for c in PLACES_CSV_COLUMNS
+                    if c not in ("relevant", "change") or any(c in pl for pl in places))
     if ext == ".jsonl":
         with p.open("w", encoding="utf-8", newline="\n") as f:
             for place in places:
                 f.write(json.dumps(place, ensure_ascii=False) + "\n")
+    elif ext == ".xlsx":
+        _write_xlsx(places, p, columns)
+    elif ext == ".html":
+        _write_map(places, p, title, provider)
     else:
         with p.open("w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
-            w.writerow(PLACES_CSV_COLUMNS)
+            w.writerow(columns)
             for place in places:
-                w.writerow(["; ".join(v) if isinstance(v := place.get(c), list) else ("" if v is None else v)
-                            for c in PLACES_CSV_COLUMNS])
+                w.writerow([_csv_safe(_cell(place.get("ids") or place.get("id") if c == "id" else place.get(c)))
+                            for c in columns])
     return str(p.resolve())
 
 
@@ -3394,11 +3851,14 @@ class Scraper:
                      radius_m: int | None = None, bbox: str | None = None, tags: list[str] | None = None,
                      emails: bool = False, use_cache: bool = True, area: str | None = None,
                      details: bool = False, max_time: float | None = None, estado: str | None = None,
-                     keep_all: bool = False, synonyms: bool = True) -> dict:
+                     keep_all: bool = False, synonyms: bool = True, resume: bool = False,
+                     compare: str | None = None) -> dict:
         """Negocios y lugares por categoría o nombre cerca de un sitio, en una ciudad (area) o en un
         estado de México entero (estado). Si el giro es conocido se buscan también sus sinónimos y se
         quitan los resultados que no son del giro (keep_all=True los deja marcados con relevant=false).
-        Con emails=True visita la web de cada uno para buscar correos publicados.
+        Con emails=True visita la web de cada uno para buscar correos, redes sociales y WhatsApp.
+        resume=True continúa un recorrido de Google Maps que se cortó; compare=archivo marca los
+        nuevos frente a una lista guardada antes y devuelve los que ya no aparecen.
         Nunca lanza excepciones."""
         query = " ".join((query or "").split())
         near = " ".join((near or "").split()) or None
@@ -3413,6 +3873,13 @@ class Scraper:
         if not query and not tags:
             out["error"] = "Indica qué buscar (p. ej. \"cafeterías\") o una etiqueta con --tag."
             return out
+        previous = None
+        if compare:
+            try:
+                previous = load_places_file(compare)
+            except (OSError, ValueError) as e:
+                out["error"] = f"No se pudo leer la lista anterior {compare}: {e}"
+                return out
         try:
             prov = places_provider(provider)
             box = parse_bbox(bbox) if bbox else None
@@ -3499,7 +3966,7 @@ class Scraper:
         key = "places:" + json.dumps([prov, auto, endpoints, query, near, limit, radius_m, box, tag_filters, lang, region,
                                       details if prov in ("gmaps", "todas") else False, state, synonyms, 2])
 
-        res = self.cache.get(key) if use_cache else None
+        res = self.cache.get(key) if use_cache and not resume else None
         if res is not None:
             out["cached"] = True
         else:
@@ -3508,11 +3975,11 @@ class Scraper:
                     res = await self._places_google(query, near, limit, radius_m, box, lang, region, use_cache)
                 elif prov == "gmaps":
                     res = await self._places_gmaps(query, near, radius_m, box, limit, details, use_cache,
-                                                   max_time, queries, polygon)
+                                                   max_time, queries, polygon, resume)
                 elif prov == "todas":
                     res = await self._places_all(query, near, radius_m, box, limit, tag_filters, lang,
                                                  region, details, use_cache, max_time, topic, queries, polygon,
-                                                 state, synonyms)
+                                                 state, synonyms, resume)
                 elif prov == "denue":
                     res = await self._places_denue(query, near, radius_m, box, use_cache, topic, state, synonyms)
                     if res.get("outside_mexico") and auto:
@@ -3561,7 +4028,7 @@ class Scraper:
         places = [{"position": i + 1, **p} for i, p in enumerate(found[:limit])]
         if len(found) > limit:
             warnings.append(f"Hay {len(found)} resultados; se devuelven {limit} (sube --limit para ver más).")
-        for k in ("center", "radius_m", "bbox", "tiles", "searches", "sources", "partial", "blocked"):
+        for k in ("center", "radius_m", "bbox", "tiles", "searches", "sources", "partial", "blocked", "resumed"):
             if res.get(k) is not None:
                 out[k] = res[k]
         if res.get("provider"):          # resultado de caché tras un cambio automático de fuente
@@ -3581,9 +4048,28 @@ class Scraper:
         if not places:
             warnings.append("Sin resultados: prueba otra palabra, un radio mayor (--radius) o una etiqueta "
                             "de OSM (--tag amenity=...).")
+        for p in places:
+            tidy_place(p)
         if emails and places:
             await self._find_emails(places, use_cache)
             out["emails_found"] = sum(1 for p in places if p.get("emails"))
+            out["social_found"] = sum(1 for p in places if p.get("facebook") or p.get("instagram") or p.get("social"))
+            out["whatsapp_found"] = sum(1 for p in places if p.get("whatsapp"))
+        if previous is not None:
+            gone = compare_places(places, previous)
+            out["compare"] = {"file": str(Path(compare).resolve()), "previous": len(previous),
+                              "new": sum(1 for p in places if p["change"] == "nuevo"),
+                              "unchanged": sum(1 for p in places if p["change"] == "sin cambio"),
+                              "gone": len(gone)}
+            out["gone"] = gone
+            used = set(res.get("sources") or [out.get("provider")])
+            missing = sorted({x for q in previous for x in (q.get("sources") or [])} - used)
+            if missing:
+                warnings.append("La lista anterior traía fuentes que esta búsqueda no usó (" + ", ".join(missing)
+                                + "): sus lugares salen como «ya no aparece» aunque sigan existiendo.")
+            if res.get("partial") or res.get("blocked") or len(found) > limit:
+                warnings.append("La búsqueda quedó incompleta o recortada por --limit: algunos «ya no aparece» "
+                                "pueden seguir existiendo.")
         out.update(success=True, results_total=len(places))
         if warnings:
             out["warning"] = " ".join(warnings)
@@ -3859,7 +4345,7 @@ class Scraper:
         return data if isinstance(data, list) else []
 
     async def _places_gmaps(self, query, near, radius_m, box, limit, details, use_cache, max_time=None,
-                            queries=None, polygon=None) -> dict:
+                            queries=None, polygon=None, resume=False) -> dict:
         """Google Maps leído con el navegador, como lo vería una persona. La lista de una búsqueda
         llega como mucho a ~120 lugares, así que si se llena la zona se divide en cuatro y se repite.
         queries: varias búsquedas (sinónimos) que se recorren a la vez; polygon: contorno del estado
@@ -3885,6 +4371,14 @@ class Scraper:
         deadline = time.monotonic() + float(max_time or GMAPS_MAX_SECONDS)
         found: dict[str, dict] = {}
         state = {"searches": 0, "blocked": None, "partial": False, "errors": []}
+        ckpt_key = json.dumps(["gmaps", queries, [round(x, 6) for x in area], circle and circle[1],
+                               hashlib.sha1(json.dumps(polygon).encode()).hexdigest() if polygon else None, hl])
+        ckpt = load_checkpoint(ckpt_key) if resume else None
+        prev_searches = 0
+        if ckpt:
+            found = {p["id"]: p for p in ckpt.get("found", []) if p.get("id")}
+            prev_searches = int(ckpt.get("searches") or 0)
+            res["resumed"] = True
 
         def inside(p):
             if polygon:
@@ -3917,11 +4411,14 @@ class Scraper:
                     pages.put_nowait(page)
 
             level = [(q, area) for q in queries]
+            if ckpt:
+                level = [(q, tuple(b)) for q, b in ckpt["level"]]
             while level:
-                todo = []
-                for b in level:
+                todo, rest = [], []
+                for i, b in enumerate(level):
                     if state["searches"] >= MAX_GMAPS_SEARCHES or time.monotonic() > deadline:
                         state["partial"] = True
+                        rest = level[i:]
                         break
                     state["searches"] += 1
                     todo.append(b)
@@ -3933,6 +4430,7 @@ class Scraper:
                         continue
                     if oc.get("blocked"):
                         state["blocked"] = oc["blocked"]
+                        rest.append((q, b))          # se repetirá al continuar con --resume
                         continue
                     s, w, n, e = b
                     in_cell = 0
@@ -3950,10 +4448,15 @@ class Scraper:
                         mlat, mlon = (s + n) / 2, (w + e) / 2
                         nxt += [(q, c) for c in ((s, w, mlat, mlon), (s, mlon, mlat, e), (mlat, w, n, mlon),
                                                  (mlat, mlon, n, e)) if box_touches_polygon(c, polygon)]
-                if state["blocked"]:
+                # punto de control tras cada ronda: si se corta (tope, bloqueo o el proceso muere) se sigue aquí
+                save_checkpoint(ckpt_key, {"found": list(found.values()), "level": [[q, list(b)] for q, b in rest + nxt],
+                                           "searches": prev_searches + state["searches"]})
+                if state["blocked"] or rest:
                     state["partial"] = True
                     break
                 level = nxt
+            if not state["partial"]:
+                drop_checkpoint(ckpt_key)
             places = sorted(found.values(), key=lambda p: p.get("distance_m", 0))
             if details and places and not state["blocked"]:
                 await self._gmaps_details(pages, places[:limit], deadline, state)
@@ -3962,8 +4465,8 @@ class Scraper:
                 await context.close()
 
         res["places"] = places
-        res["searches"] = state["searches"]
-        notes = [f"Leí {state['searches']} búsquedas de Google Maps (la lista de cada una llega a ~120; "
+        res["searches"] = prev_searches + state["searches"]
+        notes = [f"Leí {res['searches']} búsquedas de Google Maps (la lista de cada una llega a ~120; "
                  "las zonas llenas se dividieron en partes)."]
         if len(queries) > 1:
             notes.append("Busqué en Google Maps «" + "», «".join(queries) + "».")
@@ -3975,8 +4478,8 @@ class Scraper:
         if state["partial"]:
             res["partial"] = True
             if not state["blocked"]:
-                notes.append("Se alcanzó el tope de búsquedas o de tiempo: puede haber más lugares; "
-                             "usa una zona más chica o más --max-time.")
+                notes.append("Se alcanzó el tope de búsquedas o de tiempo: puede haber más lugares.")
+            notes.append("Repite el mismo comando con --resume para continuar donde se quedó.")
         if state["errors"] and not places:
             return {"error": "Google Maps no respondió: " + "; ".join(state["errors"][:3])}
         if state["errors"]:
@@ -4071,11 +4574,11 @@ class Scraper:
 
     async def _places_all(self, query, near, radius_m, box, limit, tag_filters, lang, region, details,
                           use_cache, max_time=None, topic=None, queries=None, polygon=None, state=None,
-                          synonyms=True) -> dict:
+                          synonyms=True, resume=False) -> dict:
         """Todas las fuentes a la vez (Google Maps, DENUE si hay token, Google Places API si hay
         clave y OpenStreetMap), unidas sin repetidos."""
         jobs = {"gmaps": self._places_gmaps(query, near, radius_m, box, limit, details, use_cache, max_time,
-                                            queries, polygon)}
+                                            queries, polygon, resume)}
         if os.environ.get("INEGI_DENUE_TOKEN", "").strip():
             jobs["denue"] = self._places_denue(query, near, radius_m, box, use_cache, topic, state, synonyms)
         if os.environ.get("GOOGLE_PLACES_API_KEY", "").strip():
@@ -4102,6 +4605,10 @@ class Scraper:
                 res["blocked"] = True
             if src == "gmaps" and oc.get("searches"):
                 res["searches"] = oc["searches"]
+            if src == "gmaps" and oc.get("resumed"):
+                res["resumed"] = True
+            if src == "gmaps" and (oc.get("partial") or oc.get("blocked")) and oc.get("warning"):
+                notes.append(oc["warning"])
             lists.append((src, oc.get("places", [])))
             used.append(src)
             notes.append(f"{names[src]}: {len(oc.get('places', []))}.")
@@ -4171,28 +4678,31 @@ class Scraper:
         sem = asyncio.Semaphore(3)
 
         async def one(p: dict) -> None:
-            if not p.get("website") or p.get("emails"):
+            if not p.get("website"):
                 return
             async with sem:
                 try:
-                    found, checked, err = await self._site_emails(p["website"], use_cache)
+                    found, social, checked, err = await self._site_emails(p["website"], use_cache)
                 except Exception as e:  # noqa: BLE001 - un sitio roto no tumba la lista
-                    found, checked, err = [], 0, f"{type(e).__name__}: {e}"
-            p["emails"] = found
+                    found, social, checked, err = [], {}, 0, f"{type(e).__name__}: {e}"
+            p["emails"] = list(dict.fromkeys([*(p.get("emails") or []), *found]))
+            set_social(p, social)
             p["email_pages_checked"] = checked
-            if err and not found:
+            if err and not found and not p["emails"]:
                 p["email_error"] = err
 
         await asyncio.gather(*(one(p) for p in places))
 
-    async def _site_emails(self, url: str, use_cache: bool) -> tuple[list[str], int, str | None]:
-        """Correos publicados en la web de un negocio: la página indicada y, si no hay, hasta 3
-        páginas de contacto del mismo sitio. Respeta robots.txt y el filtro anti-SSRF; sin navegador."""
-        key = "emails:" + dedupe_key(url)
+    async def _site_emails(self, url: str, use_cache: bool) -> tuple[list[str], dict, int, str | None]:
+        """Correos, redes sociales y WhatsApp publicados en la web de un negocio: la página indicada y,
+        si no hay correo, hasta 3 páginas de contacto del mismo sitio. Respeta robots.txt y el filtro
+        anti-SSRF; sin navegador."""
+        key = "contacts:" + dedupe_key(url)
         if use_cache and (hit := self.cache.get(key)) is not None:
-            return hit["emails"], hit["checked"], hit.get("error")
+            return hit["emails"], hit.get("social") or {}, hit["checked"], hit.get("error")
         queue, checked, err = [url], 0, None
         found: dict[str, None] = {}
+        social: dict = {}
         i = 0
         while i < len(queue) and i < MAX_EMAIL_PAGES:
             u = queue[i]
@@ -4207,6 +4717,8 @@ class Scraper:
                 continue
             for e in extract_emails(r.text):
                 found[e] = None
+            for k, v in extract_social(r.text, r.final_url or u).items():
+                social.setdefault(k, v)
             if found:
                 break
             if i == 1:
@@ -4214,8 +4726,8 @@ class Scraper:
                 queue += [c for c in contact_links(r.text, base) if same_site(c, base)]
         emails = list(found)[:MAX_EMAILS_PER_PLACE]
         if use_cache:
-            self.cache.set(key, {"emails": emails, "checked": checked, "error": err})
-        return emails, checked, err
+            self.cache.set(key, {"emails": emails, "social": social, "checked": checked, "error": err})
+        return emails, social, checked, err
 
 
 # --------------------------------------------------------------------------- #
