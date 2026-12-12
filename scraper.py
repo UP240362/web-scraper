@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import Counter
 import email.utils
 import hashlib
 import html as html_lib
@@ -1284,7 +1285,9 @@ def _strip_tags(text: str | None) -> str:
 # negocios de México) y la API oficial de Google Places.
 
 PLACES_PROVIDERS = ("auto", "osm", "denue", "google", "gmaps", "todas")
-DENUE_ENDPOINT = "https://www.inegi.org.mx/app/api/denue/v1/consulta/Buscar"
+DENUE_BASE = "https://www.inegi.org.mx/app/api/denue/v1/consulta"
+DENUE_ENDPOINT = DENUE_BASE + "/Buscar"
+DENUE_PAGE = 5000                # filas por petición en las consultas por estado
 MAX_DENUE_RADIUS = 5000         # la API del DENUE no busca más lejos
 DENUE_ATTRIBUTION = ("Fuente: INEGI, Directorio Estadístico Nacional de Unidades Económicas (DENUE), "
                      "términos de libre uso de la información del INEGI")
@@ -1305,16 +1308,17 @@ _DENUE_ALIASES = {
 }
 MAX_PLACES_OSM = 200
 MAX_PLACES_GOOGLE = 60          # la API de Google da como mucho 3 páginas de 20
-MAX_PLACES_DENUE = 5000         # el DENUE no pagina: devuelve todo lo de cada zona
+MAX_PLACES_DENUE = 10_000       # por zonas no pagina; por estado se pide en páginas de 5000
 MAX_PLACES_GMAPS = 5000
 MAX_PLACES_ALL = 10_000
 GMAPS_SEARCH_URL = "https://www.google.com/maps/search/{q}/@{lat:.6f},{lon:.6f},{z}z?hl={hl}"
 GMAPS_LIST_CAP = 100            # Google Maps lista como mucho ~120 por búsqueda: con 100+ se divide la zona
 GMAPS_MIN_TILE_M = 1500         # no se divide por debajo de esto
 GMAPS_SPLIT_MIN = 12            # se divide si la lista se llenó y al menos tantos caen dentro de la zona
-MAX_GMAPS_SEARCHES = 150
+MAX_GMAPS_SEARCHES = 400
 GMAPS_CONCURRENCY = 3           # pestañas a la vez
 GMAPS_MAX_SECONDS = 1200        # tope total; al pasarlo se devuelve lo reunido
+GMAPS_MAX_SECONDS_STATE = 2400  # con --estado
 GMAPS_ATTRIBUTION = "Datos de Google Maps (leídos de la web pública de Google Maps)."
 DENUE_TILE_M = 7000             # lado de cada zona; un círculo de 5 km cubre un cuadrado de 7 km
 MAX_DENUE_TILES = 100           # ~4,900 km²: una ciudad grande con su zona conurbada
@@ -1332,14 +1336,14 @@ OVERPASS_TIMEOUT = 60           # segundos que se le dan al servidor para la con
 GOOGLE_PLACES_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
 OSM_ATTRIBUTION = "© Colaboradores de OpenStreetMap, datos bajo licencia ODbL (openstreetmap.org/copyright)"
 # Las políticas de uso de Nominatim y Overpass piden un User-Agent que identifique a la aplicación
-TOOL_USER_AGENT = "web-scraper/0.9 (+https://github.com/UP240362/web-scraper)"
+TOOL_USER_AGENT = "web-scraper/0.10 (+https://github.com/UP240362/web-scraper)"
 GOOGLE_FIELDS = ("id", "displayName", "formattedAddress", "location", "types", "primaryTypeDisplayName",
                  "nationalPhoneNumber", "internationalPhoneNumber", "websiteUri", "rating",
                  "userRatingCount", "regularOpeningHours.weekdayDescriptions", "googleMapsUri",
                  "businessStatus")
 PLACES_CSV_COLUMNS = ("position", "name", "category", "address", "phone", "website", "emails",
                       "opening_hours", "rating", "reviews", "lat", "lon", "distance_m", "maps_url",
-                      "status", "id")
+                      "status", "legal_name", "scian", "sources", "relevant", "id")
 _POI_KEYS = ("amenity", "shop", "tourism", "office", "leisure", "healthcare", "craft", "club")
 
 
@@ -1474,6 +1478,7 @@ def parse_denue(items, center: tuple[float, float] | None = None) -> list[dict]:
             "website": _web(site) if site and "." in site else None,
             "emails": [email] if email else [],
             "staff": _denue_text(d.get("Estrato")),
+            "scian": _denue_text(d.get("CLASE_ACTIVIDAD_ID")),
             "lat": lat, "lon": lon,
             "maps_url": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=19/{lat}/{lon}",
             "id": f"denue:{_denue_text(d.get('Id'))}" if d.get("Id") else None,
@@ -1674,6 +1679,217 @@ def merge_places(by_source: list[tuple[str, list[dict]]], center: tuple[float, f
         q["sources"] = list(dict.fromkeys(q["sources"]))
     merged.sort(key=lambda q: q.get("distance_m", 0))
     return merged
+
+
+MX_STATES = (
+    ("01", "Aguascalientes"), ("02", "Baja California"), ("03", "Baja California Sur"), ("04", "Campeche"),
+    ("05", "Coahuila de Zaragoza"), ("06", "Colima"), ("07", "Chiapas"), ("08", "Chihuahua"),
+    ("09", "Ciudad de México"), ("10", "Durango"), ("11", "Guanajuato"), ("12", "Guerrero"), ("13", "Hidalgo"),
+    ("14", "Jalisco"), ("15", "Estado de México"), ("16", "Michoacán de Ocampo"), ("17", "Morelos"),
+    ("18", "Nayarit"), ("19", "Nuevo León"), ("20", "Oaxaca"), ("21", "Puebla"), ("22", "Querétaro"),
+    ("23", "Quintana Roo"), ("24", "San Luis Potosí"), ("25", "Sinaloa"), ("26", "Sonora"), ("27", "Tabasco"),
+    ("28", "Tamaulipas"), ("29", "Tlaxcala"), ("30", "Veracruz de Ignacio de la Llave"), ("31", "Yucatán"),
+    ("32", "Zacatecas"))
+_STATE_ALIASES = {
+    "cdmx": "09", "df": "09", "distrito federal": "09", "ciudad de mexico": "09", "edomex": "15",
+    "edo mex": "15", "estado de mexico": "15", "mexico": "15", "ags": "01", "bc": "02", "bcs": "03",
+    "coahuila": "05", "michoacan": "16", "veracruz": "30", "nl": "19", "qroo": "23", "qro": "22",
+    "slp": "24", "gto": "11", "jal": "14", "queretaro arteaga": "22"}
+
+
+def mx_state(name: str) -> tuple[str, str] | None:
+    """Nombre de un estado de México (con o sin acentos, abreviado o con ", México") ->
+    (clave INEGI de dos dígitos, nombre oficial), o None si no se reconoce."""
+    f = " ".join(re.findall(r"[a-z0-9]+", _fold(name or "")))
+    cands = [f]
+    if f.endswith(" mexico") and f != "estado de mexico":
+        cands.append(f[: -len(" mexico")].strip())
+    for c in cands:
+        if c.isdigit() and 1 <= int(c) <= 32:
+            return MX_STATES[int(c) - 1]
+        if c in _STATE_ALIASES:
+            return MX_STATES[int(_STATE_ALIASES[c]) - 1]
+        for code, official in MX_STATES:
+            o = " ".join(re.findall(r"[a-z0-9]+", _fold(official)))
+            if c and (c == o or c == re.sub(r"^estado de ", "", o)):
+                return code, official
+    return None
+
+
+# Giros conocidos: palabras con que se piden, búsquedas de Google Maps (sinónimos), claves SCIAN del
+# DENUE (sector de 2 dígitos, subsector 3, rama 4 o clase 6), palabras extra para la búsqueda por zonas
+# del DENUE y raíces que deben aparecer en la categoría o el nombre para considerar un lugar «del giro».
+PLACE_TOPICS: tuple[dict, ...] = (
+    {"name": "notarías", "words": ("notaria", "notario", "notaria publica", "notario publico", "notary"),
+     "gmaps": ("notaría", "notario público"), "scian": ("541120",), "denue": ("notarias",),
+     "keys": ("notari", "notary")},
+    {"name": "abogados", "words": ("abogado", "despacho juridico", "bufete", "bufete juridico", "lawyer",
+                                   "juridico", "asesoria legal", "asesor legal", "despacho de abogado",
+                                   "servicio legal", "attorney"),
+     "gmaps": ("abogados", "despacho jurídico", "notaría"), "scian": ("5411",),
+     "denue": ("bufetes", "notarias", "tramites,legales"),
+     "keys": ("abogad", "juridic", "legal", "bufete", "notari", "derecho", "litig", "lawyer", "attorney",
+              "law firm", "jurista", "penalista", "laboralista", "defensor", "mediador")},
+    {"name": "dentistas", "words": ("dentista", "odontologo", "dentist", "consultorio dental", "clinica dental",
+                                    "ortodoncista"),
+     "gmaps": ("dentista", "clínica dental"), "scian": ("6212",), "denue": ("dentales",),
+     "keys": ("dent", "odont", "ortodon", "periodon", "implant")},
+    {"name": "médicos", "words": ("doctor", "medico", "consultorio", "consultorio medico", "medico general"),
+     "gmaps": ("médico", "consultorio médico"), "scian": ("6211",), "denue": ("medicina",),
+     "keys": ("medic", "doctor", "consultorio", "clinica", "pediatr", "ginec", "cardio", "dermat", "oftalm",
+              "otorrino", "traumat", "urolog", "neurol", "gastro", "internista", "cirujan", "psiquiat",
+              "endocrin", "oncolog", "ortoped", "salud")},
+    {"name": "contadores", "words": ("contador", "contadore", "despacho contable", "contabilidad", "accountant",
+                                     "contador publico"),
+     "gmaps": ("contador", "despacho contable"), "scian": ("5412",), "denue": ("contabilidad",),
+     "keys": ("contab", "contador", "contable", "fiscal", "auditor", "accountant", "impuesto")},
+    {"name": "farmacias", "words": ("farmacia", "pharmacy", "botica", "drugstore"),
+     "gmaps": ("farmacia",), "scian": ("464111", "464112"), "denue": ("farmacias",),
+     "keys": ("farmac", "botica", "pharmac", "drug")},
+    {"name": "cafeterías", "words": ("cafe", "cafeteria", "coffee", "coffee shop"),
+     "gmaps": ("cafetería",), "scian": ("722515",), "denue": ("cafeterias",),
+     "keys": ("cafe", "coffee", "barista", "te ")},
+    {"name": "taquerías", "words": ("taqueria", "taco"),
+     "gmaps": ("taquería",), "scian": ("722514",), "denue": ("tacos",),
+     "keys": ("taco", "taquer", "torta")},
+    {"name": "restaurantes", "words": ("restaurante", "restaurant", "fonda", "comida"),
+     "gmaps": ("restaurante", "fonda"), "scian": ("7225",), "denue": ("restaurantes",),
+     "keys": ("restaur", "fonda", "comida", "cocina", "taco", "taquer", "pizz", "marisc", "antojit", "birria",
+              "pozol", "hamburgues", "cafe", "bar", "grill", "asador", "buffet", "sushi", "cenadur", "loncher",
+              "torta", "pollo", "carnitas", "food", "diner", "bistro", "parrilla", "cantina", "gorditas")},
+    {"name": "tiendas de abarrotes", "words": ("tienda", "abarrote", "tienda de abarrote", "miscelanea", "minisuper",
+                                               "tiendita", "convenience", "tienda de conveniencia"),
+     "gmaps": ("tienda de abarrotes", "minisúper"), "scian": ("461110", "462112"), "denue": ("abarrotes",),
+     "keys": ("abarrot", "miscel", "tienda", "minisuper", "mini super", "oxxo", "eleven", "kiosko", "extra",
+              "convenien", "ultramarin", "super", "tiendita", "comercial")},
+    {"name": "talleres mecánicos", "words": ("taller", "mecanico", "taller mecanico", "car repair", "automotriz"),
+     "gmaps": ("taller mecánico",), "scian": ("8111",), "denue": ("automoviles",),
+     "keys": ("taller", "mecanic", "automotri", "auto", "frenos", "suspension", "afinacion", "transmision",
+              "llant", "hojalat", "pintura", "car repair", "lubric", "clutch", "radiador", "mofle", "motor")},
+    {"name": "estéticas y barberías", "words": ("estetica", "peluqueria", "barberia", "salon de belleza",
+                                                "hairdresser", "barber", "barbero"),
+     "gmaps": ("estética", "barbería"), "scian": ("812110",), "denue": ("belleza", "peluquerias"),
+     "keys": ("estetic", "peluquer", "barber", "belleza", "salon", "hair", "beauty", "nail", "unas", "spa",
+              "corte", "stylist", "estilist")},
+    {"name": "gimnasios", "words": ("gimnasio", "gym", "crossfit"),
+     "gmaps": ("gimnasio",), "scian": ("713943",), "denue": ("acondicionamiento",),
+     "keys": ("gim", "gym", "fitness", "crossfit", "box", "entrenamiento", "pilates", "yoga", "fit")},
+    {"name": "veterinarias", "words": ("veterinaria", "veterinario", "vet", "veterinary"),
+     "gmaps": ("veterinaria",), "scian": ("541941",), "denue": ("veterinarios",),
+     "keys": ("veterin", "vet", "mascota", "pet", "animal")},
+    {"name": "hoteles", "words": ("hotel", "motel", "hostal", "hostel", "hospedaje"),
+     "gmaps": ("hotel", "motel"), "scian": ("7211",), "denue": ("hoteles", "moteles"),
+     "keys": ("hotel", "motel", "hostal", "hostel", "posada", "hospedaje", "suites", "inn", "resort", "lodge")},
+    {"name": "inmobiliarias", "words": ("inmobiliaria", "bien raice", "real estate", "corredor inmobiliario"),
+     "gmaps": ("inmobiliaria",), "scian": ("531210",), "denue": ("inmobiliarias",),
+     "keys": ("inmobili", "bienes raic", "real estate", "realty", "propiedad", "remax", "century", "coldwell")},
+    {"name": "gasolineras", "words": ("gasolinera", "gas station", "fuel"),
+     "gmaps": ("gasolinera",), "scian": ("468411",), "denue": ("gasolina",),
+     "keys": ("gasolin", "gas", "pemex", "shell", "mobil", "g500", "combustible", "estacion de servicio")},
+    {"name": "ferreterías", "words": ("ferreteria", "tlapaleria", "hardware"),
+     "gmaps": ("ferretería",), "scian": ("467111",), "denue": ("ferreterias",),
+     "keys": ("ferreter", "tlapaler", "hardware", "material", "herramient")},
+    {"name": "papelerías", "words": ("papeleria", "stationery"),
+     "gmaps": ("papelería",), "scian": ("465311",), "denue": ("papeleria",),
+     "keys": ("papeler", "stationery", "copias", "office depot", "lumen")},
+    {"name": "tiendas de ropa", "words": ("ropa", "tienda de ropa", "boutique", "clothes"),
+     "gmaps": ("tienda de ropa", "boutique"), "scian": ("463211",), "denue": ("ropa",),
+     "keys": ("ropa", "boutique", "moda", "clothing", "fashion", "vestir", "jeans", "apparel")},
+    {"name": "panaderías", "words": ("panaderia", "pasteleria", "bakery"),
+     "gmaps": ("panadería", "pastelería"), "scian": ("311812",), "denue": ("panificacion",),
+     "keys": ("panader", "pasteler", "pan ", "bakery", "reposter", "pastel", "bollo")},
+    {"name": "carnicerías", "words": ("carniceria", "butcher"),
+     "gmaps": ("carnicería",), "scian": ("461121",), "denue": ("carnes",),
+     "keys": ("carnicer", "carne", "butcher")},
+    {"name": "psicólogos", "words": ("psicologo", "psicologia", "terapeuta", "psychologist"),
+     "gmaps": ("psicólogo",), "scian": ("621331",), "denue": ("psicologia",),
+     "keys": ("psicolog", "terap", "psych", "mental")},
+    {"name": "arquitectos", "words": ("arquitecto", "despacho de arquitectura", "arquitectura", "architect"),
+     "gmaps": ("arquitecto",), "scian": ("541310",), "denue": ("arquitectura",),
+     "keys": ("arquitect", "architect", "diseno", "construc")},
+)
+
+
+def place_topic(query: str) -> dict | None:
+    """El giro conocido que corresponde a la búsqueda ("abogados", "despachos jurídicos"...), o None.
+    Primero se compara la frase completa y luego cada palabra."""
+    words = [_singular(w) for w in re.findall(r"[a-z0-9]+", _fold(query or ""))]
+    if not words:
+        return None
+    phrase = " ".join(words)
+    for t in PLACE_TOPICS:
+        if phrase in t["words"]:
+            return t
+    for t in PLACE_TOPICS:
+        if any(w in t["words"] for w in words):
+            return t
+    return None
+
+
+def topic_queries(query: str, topic: dict | None) -> list[str]:
+    """Búsquedas de Google Maps: la del usuario y los sinónimos del giro, sin repetir."""
+    out, seen = [], set()
+    for q in [query, *((topic or {}).get("gmaps") or ())]:
+        k = " ".join(_singular(w) for w in re.findall(r"[a-z0-9]+", _fold(q)))
+        if k and k not in seen:
+            seen.add(k)
+            out.append(q)
+    return out
+
+
+def place_relevant(p: dict, topic: dict, provider: str | None = None) -> bool:
+    """¿Es del giro? Con clave SCIAN (DENUE) se decide por ella; si solo viene de OpenStreetMap ya se
+    buscó por categoría; si no, por las raíces del giro en la categoría o el nombre."""
+    sc = str(p.get("scian") or "")
+    if sc:
+        return any(sc.startswith(c) for c in topic["scian"])
+    srcs = p.get("sources") or [provider]
+    if srcs == ["osm"]:
+        return True
+    # La clase de actividad del DENUE es la clasificación oficial: el nombre engaña
+    # ("Notaría parroquial", "Bufete Express Chino")
+    name = "" if srcs == ["denue"] else p.get("name") or ""
+    text = " " + _fold(f"{p.get('category') or ''} {name}") + " "
+    return any(k in text for k in topic["keys"])
+
+
+def _in_ring(x: float, y: float, ring) -> bool:
+    inside, j = False, len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _polygons(geom: dict | None) -> list:
+    if not isinstance(geom, dict):
+        return []
+    t, c = geom.get("type"), geom.get("coordinates") or []
+    return [c] if t == "Polygon" else list(c) if t == "MultiPolygon" else []
+
+
+def in_polygon(lat: float, lon: float, geom: dict | None) -> bool:
+    """¿Está el punto dentro del polígono GeoJSON (Polygon o MultiPolygon, en lon/lat)?"""
+    for poly in _polygons(geom):
+        if poly and _in_ring(lon, lat, poly[0]) and not any(_in_ring(lon, lat, h) for h in poly[1:]):
+            return True
+    return False
+
+
+def box_touches_polygon(box: tuple[float, float, float, float], geom: dict | None) -> bool:
+    """Aproximación: alguna esquina o el centro del rectángulo cae dentro, o algún vértice del
+    polígono cae dentro del rectángulo. Sin polígono, siempre True."""
+    polys = _polygons(geom)
+    if not polys:
+        return True
+    s, w, n, e = box
+    pts = [(s, w), (s, e), (n, w), (n, e), ((s + n) / 2, (w + e) / 2)]
+    if any(in_polygon(la, lo, geom) for la, lo in pts):
+        return True
+    return any(s <= v[1] <= n and w <= v[0] <= e for poly in polys for ring in poly for v in ring)
 
 
 def parse_osm_tag(value: str) -> str:
@@ -3176,13 +3392,17 @@ class Scraper:
     async def places(self, query: str, near: str | None = None, limit: int = 20, provider: str | None = None,
                      radius_m: int | None = None, bbox: str | None = None, tags: list[str] | None = None,
                      emails: bool = False, use_cache: bool = True, area: str | None = None,
-                     details: bool = False, max_time: float | None = None) -> dict:
-        """Negocios y lugares por categoría o nombre cerca de un sitio (OpenStreetMap o Google Places
-        API). Con emails=True visita la web de cada uno para buscar correos publicados.
+                     details: bool = False, max_time: float | None = None, estado: str | None = None,
+                     keep_all: bool = False, synonyms: bool = True) -> dict:
+        """Negocios y lugares por categoría o nombre cerca de un sitio, en una ciudad (area) o en un
+        estado de México entero (estado). Si el giro es conocido se buscan también sus sinónimos y se
+        quitan los resultados que no son del giro (keep_all=True los deja marcados con relevant=false).
+        Con emails=True visita la web de cada uno para buscar correos publicados.
         Nunca lanza excepciones."""
         query = " ".join((query or "").split())
         near = " ".join((near or "").split()) or None
         area = " ".join((area or "").split()) or None
+        estado = " ".join((estado or "").split()) or None
         tags = [t for t in (tags or []) if t.strip()]
         out: dict = {"success": False, "query": query}
         if near:
@@ -3208,6 +3428,30 @@ class Scraper:
         if area and (near or box or radius_m is not None):
             out["error"] = "--area ya define la zona: no la combines con --near, --bbox ni --radius."
             return out
+        state = polygon = None
+        if estado:
+            if area or near or box or radius_m is not None:
+                out["error"] = "--estado ya define la zona: no lo combines con --area, --near, --bbox ni --radius."
+                return out
+            state = mx_state(estado)
+            if not state:
+                out["error"] = (f"No reconozco el estado «{estado}». --estado es para los 32 estados de México "
+                                "(p. ej. \"Aguascalientes\", \"Nuevo León\", \"CDMX\"); para otra zona usa --area.")
+                return out
+            out["estado"] = state[1]
+            try:
+                geo = await self.geocode(f"{state[1]}, México", use_cache, state=True)
+            except httpx.HTTPError as e:
+                geo = None
+                if prov != "denue":
+                    out["error"] = f"No se pudo ubicar «{state[1]}»: {type(e).__name__}: {e}"
+                    return out
+            if geo and geo.get("bbox"):
+                box = tuple(geo["bbox"])
+                polygon = geo.get("polygon")
+            elif prov != "denue":
+                out["error"] = f"No encontré el contorno de «{state[1]}» en OpenStreetMap; usa --area o --bbox."
+                return out
         if area:          # la ciudad o colonia entera: su rectángulo según OpenStreetMap
             try:
                 geo = await self.geocode(area, use_cache)
@@ -3220,7 +3464,7 @@ class Scraper:
                 return out
             box = tuple(geo["bbox"])
         auto = not (provider or os.environ.get("SCRAPER_PLACES_PROVIDER"))
-        if prov in ("osm", "denue", "gmaps", "todas") and not near and not box:
+        if prov in ("osm", "denue", "gmaps", "todas") and not near and not box and not state:
             src = {"osm": "OpenStreetMap", "denue": "el DENUE", "gmaps": "Google Maps"}.get(prov, "todas las fuentes")
             out["error"] = f"Con {src} indica dónde buscar: --near \"Ciudad, Estado\", --area o --bbox."
             return out
@@ -3247,8 +3491,12 @@ class Scraper:
         out["provider"] = prov
         lang, region = _primary_lang(self.headers["Accept-Language"])
         endpoints = [os.environ.get("SCRAPER_NOMINATIM_URL", ""), os.environ.get("SCRAPER_OVERPASS_URL", "")]
+        topic = place_topic(query) if query else None
+        queries = topic_queries(query, topic if synonyms else None)
+        if state and max_time is None:
+            max_time = GMAPS_MAX_SECONDS_STATE
         key = "places:" + json.dumps([prov, auto, endpoints, query, near, limit, radius_m, box, tag_filters, lang, region,
-                                      details if prov in ("gmaps", "todas") else False])
+                                      details if prov in ("gmaps", "todas") else False, state, synonyms, 2])
 
         res = self.cache.get(key) if use_cache else None
         if res is not None:
@@ -3258,12 +3506,14 @@ class Scraper:
                 if prov == "google":
                     res = await self._places_google(query, near, limit, radius_m, box, lang, region, use_cache)
                 elif prov == "gmaps":
-                    res = await self._places_gmaps(query, near, radius_m, box, limit, details, use_cache, max_time)
+                    res = await self._places_gmaps(query, near, radius_m, box, limit, details, use_cache,
+                                                   max_time, queries, polygon)
                 elif prov == "todas":
-                    res = await self._places_all(query, near, radius_m, box, limit, tag_filters, lang, region,
-                                                 details, use_cache, max_time)
+                    res = await self._places_all(query, near, radius_m, box, limit, tag_filters, lang,
+                                                 region, details, use_cache, max_time, topic, queries, polygon,
+                                                 state, synonyms)
                 elif prov == "denue":
-                    res = await self._places_denue(query, near, radius_m, box, use_cache)
+                    res = await self._places_denue(query, near, radius_m, box, use_cache, topic, state, synonyms)
                     if res.get("outside_mexico") and auto:
                         prov = "osm"
                         res = await self._places_osm(query, near, min(limit, MAX_PLACES_OSM), radius_m, box,
@@ -3287,7 +3537,29 @@ class Scraper:
             out["error"] = res["error"]
             return out
 
-        places = [{"position": i + 1, **p} for i, p in enumerate(res.get("places", [])[:limit])]
+        found = res.get("places", [])
+        if polygon:          # el rectángulo del estado incluye pedazos de los vecinos (el DENUE ya viene por estado)
+            found = [p for p in found if "denue" in (p.get("sources") or [res.get("provider", prov)])
+                     or in_polygon(p["lat"], p["lon"], polygon)]
+        if topic:
+            found = [{**p, "relevant": place_relevant(p, topic, res.get("provider", prov))} for p in found]
+            off = [p for p in found if not p["relevant"]]
+            if off and not keep_all:
+                found = [p for p in found if p["relevant"]]
+                for p in found:
+                    p.pop("relevant", None)
+                cats = Counter(p.get("category") or "sin categoría" for p in off).most_common(4)
+                out["filtered_out"] = len(off)
+                warnings.append(f"Quité {len(off)} resultados que no parecen ser {topic['name']} ("
+                                + ", ".join(f"{c}: {n}" for c, n in cats)
+                                + "). Usa --keep-all para conservarlos marcados con relevant=false.")
+            elif not keep_all:
+                for p in found:
+                    p.pop("relevant", None)
+            out["topic"] = topic["name"]
+        places = [{"position": i + 1, **p} for i, p in enumerate(found[:limit])]
+        if len(found) > limit:
+            warnings.append(f"Hay {len(found)} resultados; se devuelven {limit} (sube --limit para ver más).")
         for k in ("center", "radius_m", "bbox", "tiles", "searches", "sources", "partial", "blocked"):
             if res.get(k) is not None:
                 out[k] = res[k]
@@ -3324,14 +3596,17 @@ class Scraper:
                                  headers={"User-Agent": TOOL_USER_AGENT,
                                           "Accept-Language": self.headers["Accept-Language"]})
 
-    async def geocode(self, place: str, use_cache: bool = True) -> dict | None:
-        """Coordenadas de un lugar con Nominatim (OpenStreetMap): {lat, lon, name} o None."""
+    async def geocode(self, place: str, use_cache: bool = True, state: bool = False) -> dict | None:
+        """Coordenadas de un lugar con Nominatim (OpenStreetMap): {lat, lon, name, bbox} o None.
+        Con state=True busca solo estados y añade su contorno simplificado (polygon, GeoJSON)."""
         endpoint = os.environ.get("SCRAPER_NOMINATIM_URL", "").strip() or NOMINATIM_ENDPOINT
-        key = "geocode2:" + json.dumps([endpoint, place, self.headers["Accept-Language"]])
+        key = "geocode2:" + json.dumps([endpoint, place, self.headers["Accept-Language"]] + (["state"] if state else []))
         if use_cache and (hit := self.cache.get(key)) is not None:
             return hit.get("result")
         lang, _ = _primary_lang(self.headers["Accept-Language"])
         params = {"q": place, "format": "jsonv2", "limit": 1}
+        if state:
+            params.update(featureType="state", polygon_geojson=1, polygon_threshold=0.003)
         if lang:
             params["accept-language"] = lang
         async with self._tool_client() as client:
@@ -3352,6 +3627,8 @@ class Scraper:
                     result["bbox"] = [s, w, n, e]
             except (TypeError, ValueError):
                 pass
+            if state and _polygons(d.get("geojson")):
+                result["polygon"] = d["geojson"]
         if use_cache:
             self.cache.set(key, {"result": result})
         return result
@@ -3420,13 +3697,17 @@ class Scraper:
                               "Para una categoría exacta usa --tag (p. ej. --tag shop=car_repair).")
         return res
 
-    async def _places_denue(self, query, near, radius_m, box, use_cache) -> dict:
+    async def _places_denue(self, query, near, radius_m, box, use_cache, topic=None, state=None,
+                            synonyms=True) -> dict:
         """Búsqueda en el DENUE del INEGI (API oficial y gratuita, requiere INEGI_DENUE_TOKEN). La API
-        solo busca hasta 5 km alrededor de un punto: las zonas mayores se dividen en partes."""
+        solo busca hasta 5 km alrededor de un punto: las zonas mayores se dividen en partes. Con
+        state=(clave, nombre) consulta el estado entero por actividad SCIAN o por palabra."""
         token = os.environ.get("INEGI_DENUE_TOKEN", "").strip()
         if not token:
             return {"error": "Falta INEGI_DENUE_TOKEN con el token gratuito de la API del DENUE "
                              "(se pide en inegi.org.mx/servicios/api_denue.html)."}
+        if state:
+            return await self._denue_state(query, box, token, topic, state)
         res: dict = {}
         if box:
             s, w, n, e = box
@@ -3458,6 +3739,8 @@ class Scraper:
         conds = denue_conditions(query)
         if not conds:
             return {"error": "Escribe qué buscar (p. ej. \"abogados\" o el nombre del negocio)."}
+        if topic and synonyms:          # otras palabras del giro; lo ajeno se descarta luego por clave SCIAN
+            conds += [w for w in topic["denue"] if _fold(w) not in (_fold(c) for c in conds)]
         if len(queries) > 1:
             res["tiles"] = len(queries)
 
@@ -3482,8 +3765,9 @@ class Scraper:
         res["places"] = sorted(places, key=lambda p: p.get("distance_m", 0))
         notes = []
         if len(conds) > 1:
-            notes.append(f"Busqué «{conds[0].replace(',', ' ')}» y también «{conds[1]}», que es como el "
-                         "DENUE nombra esa actividad.")
+            notes.append(f"Busqué «{conds[0].replace(',', ' ')}» y también "
+                         + ", ".join(f"«{c.replace(',', ' ')}»" for c in conds[1:])
+                         + ", que es como el DENUE nombra esa actividad.")
         if len(queries) > 1:
             notes.append(f"El DENUE busca hasta 5 km por consulta: dividí la zona en {len(queries)} partes "
                          "y junté los resultados sin repetidos.")
@@ -3491,10 +3775,63 @@ class Scraper:
             res["warning"] = " ".join(notes)
         return res
 
+    async def _denue_state(self, query, box, token, topic, state) -> dict:
+        """El estado entero: por clase/rama SCIAN si el giro es conocido (BuscarAreaAct) o por palabra
+        (BuscarEntidad), en páginas de 5000 filas."""
+        code, name = state
+        res: dict = {"state": name}
+        center = None
+        if box:
+            res["bbox"] = list(box)
+            center = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        paths = []
+        if topic:
+            for sc in topic["scian"]:
+                slots = {2: 0, 3: 1, 4: 2, 6: 3}[len(sc)]
+                act = ["0", "0", "0", "0"]
+                act[slots] = sc
+                paths.append(lambda a, b, act=act: f"BuscarAreaAct/{code}/0/0/0/0/{'/'.join(act)}/0/{a}/{b}/0")
+        else:
+            for cond in denue_conditions(query):
+                paths.append(lambda a, b, cond=cond: f"BuscarEntidad/{quote(cond, safe=',')}/{code}/{a}/{b}")
+        if not paths:
+            return {"error": "Escribe qué buscar (p. ej. \"abogados\" o el nombre del negocio)."}
+        sem = asyncio.Semaphore(DENUE_CONCURRENCY)
+        async with self._tool_client(timeout=max(self.timeout, 60.0)) as client:
+            async def pages(path):
+                rows, start = [], 1
+                while len(rows) < MAX_PLACES_ALL:
+                    async with sem:
+                        part = await self._denue_get(
+                            client, f"{DENUE_BASE}/{path(start, start + DENUE_PAGE - 1)}/{quote(token, safe='')}")
+                    if isinstance(part, dict):
+                        return part
+                    rows += part
+                    if len(part) < DENUE_PAGE:
+                        break
+                    start += DENUE_PAGE
+                return rows
+            results = await asyncio.gather(*(pages(pth) for pth in paths))
+        merged: dict[str, dict] = {}
+        for rows in results:
+            if isinstance(rows, dict):
+                return rows
+            for p in parse_denue(rows, center):
+                merged.setdefault(p.get("id") or f"{p['name']}|{p['lat']}|{p['lon']}", p)
+        res["places"] = sorted(merged.values(), key=lambda p: p.get("distance_m", 0))
+        res["warning"] = (f"Consulté el DENUE de todo {name} por actividad SCIAN "
+                          f"({', '.join(topic['scian'])}: {topic['name']})." if topic else
+                          f"Consulté el DENUE de todo {name} por la palabra «{query}» (giro no reconocido: "
+                          "busca en el nombre y la actividad).")
+        return res
+
     async def _denue_request(self, client, cond, pt, radius, token) -> list | dict:
         """Una consulta al DENUE: lista de filas, o {"error": ...}."""
         url = (f"{DENUE_ENDPOINT}/{quote(cond, safe=',')}/{pt[0]:.6f},{pt[1]:.6f}/"
                f"{int(radius)}/{quote(token, safe='')}")
+        return await self._denue_get(client, url)
+
+    async def _denue_get(self, client, url) -> list | dict:
         r = await client.get(url, headers={"Accept": "application/json"})
         body = r.text.strip()
         if "no autorizado" in body[:200].lower() or r.status_code in (401, 403):
@@ -3520,9 +3857,13 @@ class Scraper:
         data = json.loads(body)
         return data if isinstance(data, list) else []
 
-    async def _places_gmaps(self, query, near, radius_m, box, limit, details, use_cache, max_time=None) -> dict:
+    async def _places_gmaps(self, query, near, radius_m, box, limit, details, use_cache, max_time=None,
+                            queries=None, polygon=None) -> dict:
         """Google Maps leído con el navegador, como lo vería una persona. La lista de una búsqueda
-        llega como mucho a ~120 lugares, así que si se llena la zona se divide en cuatro y se repite."""
+        llega como mucho a ~120 lugares, así que si se llena la zona se divide en cuatro y se repite.
+        queries: varias búsquedas (sinónimos) que se recorren a la vez; polygon: contorno del estado
+        (las zonas que quedan fuera no se buscan)."""
+        queries = list(queries or [query])
         res: dict = {}
         circle = None
         if box:
@@ -3545,6 +3886,8 @@ class Scraper:
         state = {"searches": 0, "blocked": None, "partial": False, "errors": []}
 
         def inside(p):
+            if polygon:
+                return in_polygon(p["lat"], p["lon"], polygon)
             if circle:
                 return haversine_m(center[0], center[1], p["lat"], p["lon"]) <= circle[1]
             return area[0] <= p["lat"] <= area[2] and area[1] <= p["lon"] <= area[3]
@@ -3564,14 +3907,15 @@ class Scraper:
             for _ in range(GMAPS_CONCURRENCY):
                 pages.put_nowait(await context.new_page())
 
-            async def run(cell_box):
+            async def run(item):
+                q, cell_box = item
                 page = await pages.get()
                 try:
-                    return await self._gmaps_search(page, query, cell_box, hl, center, deadline)
+                    return await self._gmaps_search(page, q, cell_box, hl, center, deadline)
                 finally:
                     pages.put_nowait(page)
 
-            level = [area]
+            level = [(q, area) for q in queries]
             while level:
                 todo = []
                 for b in level:
@@ -3582,7 +3926,7 @@ class Scraper:
                     todo.append(b)
                 outcomes = await asyncio.gather(*(run(b) for b in todo), return_exceptions=True)
                 nxt = []
-                for b, oc in zip(todo, outcomes):
+                for (q, b), oc in zip(todo, outcomes):
                     if isinstance(oc, Exception):
                         state["errors"].append(f"{type(oc).__name__}: {str(oc).splitlines()[0] if str(oc) else ''}")
                         continue
@@ -3600,7 +3944,8 @@ class Scraper:
                     # Google rellena la lista con lugares de fuera: solo se divide si la zona en sí está llena
                     if oc["full"] and big and in_cell >= GMAPS_SPLIT_MIN:
                         mlat, mlon = (s + n) / 2, (w + e) / 2
-                        nxt += [(s, w, mlat, mlon), (s, mlon, mlat, e), (mlat, w, n, mlon), (mlat, mlon, n, e)]
+                        nxt += [(q, c) for c in ((s, w, mlat, mlon), (s, mlon, mlat, e), (mlat, w, n, mlon),
+                                                 (mlat, mlon, n, e)) if box_touches_polygon(c, polygon)]
                 if state["blocked"]:
                     state["partial"] = True
                     break
@@ -3616,6 +3961,8 @@ class Scraper:
         res["searches"] = state["searches"]
         notes = [f"Leí {state['searches']} búsquedas de Google Maps (la lista de cada una llega a ~120; "
                  "las zonas llenas se dividieron en partes)."]
+        if len(queries) > 1:
+            notes.append("Busqué en Google Maps «" + "», «".join(queries) + "».")
         if state["blocked"]:
             res["blocked"] = True
             if not places:
@@ -3719,12 +4066,14 @@ class Scraper:
         await asyncio.gather(*(one(p) for p in places))
 
     async def _places_all(self, query, near, radius_m, box, limit, tag_filters, lang, region, details,
-                          use_cache, max_time=None) -> dict:
+                          use_cache, max_time=None, topic=None, queries=None, polygon=None, state=None,
+                          synonyms=True) -> dict:
         """Todas las fuentes a la vez (Google Maps, DENUE si hay token, Google Places API si hay
         clave y OpenStreetMap), unidas sin repetidos."""
-        jobs = {"gmaps": self._places_gmaps(query, near, radius_m, box, limit, details, use_cache, max_time)}
+        jobs = {"gmaps": self._places_gmaps(query, near, radius_m, box, limit, details, use_cache, max_time,
+                                            queries, polygon)}
         if os.environ.get("INEGI_DENUE_TOKEN", "").strip():
-            jobs["denue"] = self._places_denue(query, near, radius_m, box, use_cache)
+            jobs["denue"] = self._places_denue(query, near, radius_m, box, use_cache, topic, state, synonyms)
         if os.environ.get("GOOGLE_PLACES_API_KEY", "").strip():
             jobs["google"] = self._places_google(query, near, MAX_PLACES_GOOGLE, radius_m, box, lang, region, use_cache)
         jobs["osm"] = self._places_osm(query, near, MAX_PLACES_OSM, radius_m, box, tag_filters, lang, use_cache)
@@ -3740,7 +4089,7 @@ class Scraper:
             if oc.get("error"):
                 notes.append(f"{names[src]}: {oc['error']}")
                 continue
-            for k in ("center", "radius_m", "bbox"):
+            for k in ("center", "radius_m", "bbox", "tiles"):
                 if oc.get(k) is not None:
                     res.setdefault(k, oc[k])
             if oc.get("partial"):

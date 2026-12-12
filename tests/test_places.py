@@ -331,15 +331,20 @@ def test_places_provider_denue_order():
 async def test_places_denue_merges_alias_search(monkeypatch):
     monkeypatch.setenv("INEGI_DENUE_TOKEN", "mi-token")
     respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    church = {**DENUE_ROWS[1], "Id": "333", "Nombre": "NOTARIA PARROQUIAL",
+              "Clase_actividad": "Asociaciones y organizaciones religiosas"}
     route = respx.get(url__startswith=DENUE_URL).mock(side_effect=[
-        httpx.Response(200, json=DENUE_ROWS[:1]), httpx.Response(200, json=DENUE_ROWS)])
+        httpx.Response(200, json=DENUE_ROWS[:1]), httpx.Response(200, json=DENUE_ROWS),
+        httpx.Response(200, json=[church]), httpx.Response(200, text="No hay resultados.")])
     async with Scraper(cache_ttl=0) as s:
         res = await s.places("abogados", near="Aguascalientes", radius_m=2000, emails=True)
     assert res["success"] and res["provider"] == "denue" and res["results_total"] == 2
-    assert "INEGI" in res["attribution"] and "bufetes" in res["warning"]
+    assert "INEGI" in res["attribution"] and "bufetes" in res["warning"] and res["topic"] == "abogados"
+    assert res["filtered_out"] == 1 and "religiosas" in res["warning"]   # la notaría parroquial no es del giro
     urls = [str(c.request.url) for c in route.calls]
     assert urls[0] == f"{DENUE_URL}/abogados/21.880000,-102.290000/2000/mi-token"
     assert urls[1].startswith(f"{DENUE_URL}/bufetes/")
+    assert urls[2].startswith(f"{DENUE_URL}/notarias/") and urls[3].startswith(f"{DENUE_URL}/tramites,legales/")
     assert res["places"][0]["emails"] == ["contacto@ryr.mx"]   # ya traía correo: no se visita la web
 
 
@@ -394,7 +399,7 @@ async def test_places_denue_no_results_text_is_empty_not_error(monkeypatch):
         httpx.Response(200, text="No hay resultados.", headers={"content-type": "text/plain"}),
         httpx.Response(200, json=DENUE_ROWS)])
     async with Scraper(cache_ttl=0) as s:
-        res = await s.places("abogados", near="Aguascalientes")
+        res = await s.places("abogados", near="Aguascalientes", synonyms=False)
     assert res["success"] and res["results_total"] == 2
 
 
@@ -419,7 +424,7 @@ async def test_places_denue_splits_large_radius(monkeypatch):
     async with Scraper(cache_ttl=0) as s:
         res = await s.places("abogados", near="Aguascalientes", radius_m=8000, limit=5000)
     assert res["success"] and res["provider"] == "denue" and res["tiles"] == 9
-    assert route.call_count == 18                # 9 zonas x ("abogados", "bufetes")
+    assert route.call_count == 36                # 9 zonas x ("abogados", "bufetes", "notarias", "tramites,legales")
     assert [p["name"] for p in res["places"]] == ["RAMIREZ & RAMIREZ ABOGADOS", "DESPACHO LEJANO"]
     assert "9 partes" in res["warning"]
     radii = {str(c.request.url).split("/")[-2] for c in route.calls}
@@ -436,7 +441,8 @@ async def test_places_area_uses_city_box(monkeypatch):
         res = await s.places("bufetes", area="Aguascalientes, México", limit=5000)
         mixed = await s.places("bufetes", area="Aguascalientes", near="Ags")
     assert res["success"] and res["area"] == "Aguascalientes, México"
-    assert res["bbox"] == [21.80, -102.36, 21.96, -102.22] and res["tiles"] == route.call_count
+    assert res["bbox"] == [21.80, -102.36, 21.96, -102.22]
+    assert res["tiles"] * 3 == route.call_count     # "bufetes", "notarias", "tramites,legales" por zona
     assert res["results_total"] == 2
     assert "--area" in mixed["error"]
     a = cli.build_parser().parse_args(["places", "bufetes", "--area", "Ags", "--limit", "5000"])
@@ -493,3 +499,143 @@ async def test_places_gmaps_needs_text_and_place():
     a = cli.build_parser().parse_args(["places", "abogados", "--near", "Ags", "--provider", "todas",
                                        "--details", "--max-time", "300"])
     assert a.provider == "todas" and a.details and a.max_time == 300
+
+
+# ---------------------------------------------------------------- giros, estados y relevancia
+
+def test_place_topic_and_synonyms():
+    assert scraper.place_topic("Despachos jurídicos")["name"] == "abogados"
+    assert scraper.place_topic("notarías")["name"] == "notarías"
+    assert scraper.place_topic("tiendas de ropa")["name"] == "tiendas de ropa"     # la frase gana a "tienda"
+    assert scraper.place_topic("tiendas")["name"] == "tiendas de abarrotes"
+    assert scraper.place_topic("bienes raíces")["name"] == "inmobiliarias"
+    assert scraper.place_topic("oxxo") is None and scraper.place_topic("") is None
+    t = scraper.place_topic("abogados")
+    assert scraper.topic_queries("abogados", t) == ["abogados", "despacho jurídico", "notaría"]
+    assert scraper.topic_queries("farmacias", scraper.place_topic("farmacias")) == ["farmacias"]
+    assert scraper.topic_queries("oxxo", None) == ["oxxo"]
+    for topic in scraper.PLACE_TOPICS:          # claves SCIAN con longitud de sector, subsector, rama o clase
+        assert topic["scian"] and all(len(c) in (2, 3, 4, 6) and c.isdigit() for c in topic["scian"])
+
+
+def test_mx_state():
+    assert scraper.mx_state("aguascalientes, México") == ("01", "Aguascalientes")
+    assert scraper.mx_state("CDMX") == ("09", "Ciudad de México")
+    assert scraper.mx_state("Estado de México")[0] == "15"
+    assert scraper.mx_state("Nuevo Leon") == ("19", "Nuevo León")
+    assert scraper.mx_state("Veracruz")[0] == "30" and scraper.mx_state("32")[1] == "Zacatecas"
+    assert scraper.mx_state("Texas") is None and scraper.mx_state("") is None
+
+
+SQUARE = {"type": "Polygon", "coordinates": [[[-103, 21], [-102, 21], [-102, 22], [-103, 22], [-103, 21]],
+                                              [[-102.6, 21.4], [-102.4, 21.4], [-102.4, 21.6], [-102.6, 21.6],
+                                               [-102.6, 21.4]]]}
+
+
+def test_polygon_helpers():
+    assert scraper.in_polygon(21.8, -102.8, SQUARE)
+    assert not scraper.in_polygon(21.5, -102.5, SQUARE)          # en el hueco
+    assert not scraper.in_polygon(22.5, -102.5, SQUARE)
+    multi = {"type": "MultiPolygon", "coordinates": [SQUARE["coordinates"]]}
+    assert scraper.in_polygon(21.8, -102.8, multi)
+    assert scraper.box_touches_polygon((21.9, -102.9, 23, -101), SQUARE)       # esquina dentro
+    assert scraper.box_touches_polygon((20, -104, 23, -101), SQUARE)           # lo contiene entero
+    assert not scraper.box_touches_polygon((23, -104, 24, -103.5), SQUARE)
+    assert scraper.box_touches_polygon((23, -104, 24, -103.5), None)
+
+
+def test_place_relevant():
+    t = scraper.place_topic("abogados")
+    assert scraper.place_relevant({"scian": "541120", "category": "Notarías públicas"}, t)
+    assert not scraper.place_relevant({"scian": "813210", "name": "NOTARIA PARROQUIAL"}, t)
+    # del DENUE sin clave (búsqueda por zonas): manda la clase de actividad, no el nombre
+    assert not scraper.place_relevant({"name": "BUFETE EXPRESS CHINO", "category": "Restaurantes"}, t, "denue")
+    assert scraper.place_relevant({"name": "X", "category": "Bufetes jurídicos"}, t, "denue")
+    assert scraper.place_relevant({"name": "Lic. Pérez", "category": "Abogado"}, t, "gmaps")
+    assert scraper.place_relevant({"name": "Pérez & Asociados Abogados", "category": "Oficinas de empresa"}, t, "gmaps")
+    assert not scraper.place_relevant({"name": "Fiscalía General", "category": "Fiscalía pública"}, t, "gmaps")
+    assert scraper.place_relevant({"name": "Sin datos", "category": None}, t, "osm")   # OSM ya buscó por categoría
+    assert scraper.place_relevant({"name": "Pérez", "category": "Abogado", "sources": ["gmaps", "osm"]}, t)
+
+
+STATE_GEO = [{"lat": "21.9", "lon": "-102.5", "display_name": "Aguascalientes, México",
+              "boundingbox": ["21", "22", "-103", "-102"], "geojson": SQUARE}]
+
+
+@respx.mock
+async def test_places_denue_whole_state_pages(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    monkeypatch.setattr(scraper, "DENUE_PAGE", 2)
+    geo = respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=STATE_GEO)
+    rows = [{**DENUE_ROWS[0], "Id": str(i), "CLASE_ACTIVIDAD_ID": "541110"} for i in range(3)]
+    area = respx.get(url__startswith=scraper.DENUE_BASE + "/BuscarAreaAct/").mock(side_effect=[
+        httpx.Response(200, json=rows[:2]), httpx.Response(200, json=json.dumps(rows[2:]))])
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("abogados", estado="Aguascalientes", provider="denue", limit=100)
+        bad = await s.places("abogados", estado="Texas", provider="denue")
+        mixed = await s.places("abogados", estado="Aguascalientes", near="Ags")
+    assert res["success"] and res["estado"] == "Aguascalientes" and res["results_total"] == 3
+    assert "todo Aguascalientes" in res["warning"] and res["places"][0]["scian"] == "541110"
+    urls = [str(c.request.url) for c in area.calls]
+    assert urls == [f"{scraper.DENUE_BASE}/BuscarAreaAct/01/0/0/0/0/0/0/5411/0/0/1/2/0/t",
+                    f"{scraper.DENUE_BASE}/BuscarAreaAct/01/0/0/0/0/0/0/5411/0/0/3/4/0/t"]
+    q = parse_qs(geo.calls[0].request.url.query.decode())
+    assert q["featureType"] == ["state"] and q["polygon_geojson"] == ["1"]
+    assert "No reconozco el estado" in bad["error"] and "--estado ya define" in mixed["error"]
+
+
+@respx.mock
+async def test_places_denue_state_by_word_when_topic_unknown(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=STATE_GEO)
+    ent = respx.get(url__startswith=scraper.DENUE_BASE + "/BuscarEntidad/").respond(200, json=DENUE_ROWS)
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("oxxo", estado="ags", provider="denue")
+    assert res["success"] and res["results_total"] == 2 and "topic" not in res
+    assert str(ent.calls[0].request.url).startswith(f"{scraper.DENUE_BASE}/BuscarEntidad/oxxo/01/1/5000/")
+
+
+@respx.mock
+async def test_places_relevance_filter_keep_all_and_state_polygon(monkeypatch):
+    """OSM no se filtra por relevancia, pero sí por el contorno del estado."""
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=STATE_GEO)
+    elements = {"elements": [
+        {"type": "node", "id": 1, "lat": 21.8, "lon": -102.8, "tags": {"office": "lawyer", "name": "Dentro"}},
+        {"type": "node", "id": 2, "lat": 21.5, "lon": -102.5, "tags": {"office": "lawyer", "name": "En el hueco"}}]}
+    respx.post(OVERPASS).respond(200, json=elements, headers=JSON)
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("abogados", estado="Aguascalientes", provider="osm")
+    assert res["success"] and [p["name"] for p in res["places"]] == ["Dentro"]
+    assert "relevant" not in res["places"][0]
+
+
+def test_cli_places_state_flags():
+    args = cli.build_parser().parse_args(
+        ["places", "abogados", "--estado", "Aguascalientes", "--keep-all", "--no-synonyms"])
+    assert args.estado == "Aguascalientes" and args.keep_all and args.no_synonyms
+
+
+async def test_places_gmaps_synonyms_relevance_and_keep_all(monkeypatch):
+    seen = {}
+
+    async def fake_gmaps(self, query, near, radius_m, box, limit, details, use_cache, max_time=None,
+                         queries=None, polygon=None):
+        seen.update(queries=queries, polygon=polygon, max_time=max_time)
+        return {"places": [
+            {"name": "Pérez Abogados", "category": "Abogado", "lat": 21.8, "lon": -102.8, "id": "gmaps:1"},
+            {"name": "Fiscalía General", "category": "Fiscalía pública", "lat": 21.8, "lon": -102.7, "id": "gmaps:2"},
+            {"name": "Fuera", "category": "Abogado", "lat": 22.5, "lon": -102.5, "id": "gmaps:3"}]}
+    monkeypatch.setattr(Scraper, "_places_gmaps", fake_gmaps)
+    respx_mock = respx.mock()
+    respx_mock.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=STATE_GEO)
+    with respx_mock:
+        async with Scraper(cache_ttl=0) as s:
+            res = await s.places("abogados", estado="Aguascalientes", provider="gmaps")
+            kept = await s.places("abogados", estado="Aguascalientes", provider="gmaps", keep_all=True)
+            exact = await s.places("abogados", estado="Aguascalientes", provider="gmaps", synonyms=False)
+    assert [p["name"] for p in res["places"]] == ["Pérez Abogados"]          # "Fuera" quedó fuera del estado
+    assert res["filtered_out"] == 1 and "Fiscalía pública" in res["warning"] and "--keep-all" in res["warning"]
+    assert [(p["name"], p["relevant"]) for p in kept["places"]] == [("Pérez Abogados", True),
+                                                                    ("Fiscalía General", False)]
+    assert exact["success"] and seen["queries"] == ["abogados"]
+    assert seen["polygon"] == SQUARE and seen["max_time"] == scraper.GMAPS_MAX_SECONDS_STATE

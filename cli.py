@@ -5,7 +5,7 @@ Interfaz de línea de comandos para agentes. Siempre imprime JSON por stdout.
   python cli.py map URL [--search "palabras"] [--limit N]
   python cli.py crawl URL [--max-depth N] [--max-pages N] [--include REGEX] [--exclude REGEX] [--max-time S] ...
   python cli.py search "palabras" [--limit N] [--site dominio] [--scrape N] [--provider searxng|brave|duckduckgo]
-  python cli.py places "cafeterías" --near "Ciudad, Estado" [--radius 2km] [--emails] [--out lugares.csv]
+  python cli.py places "cafeterías" (--near "Ciudad, Estado" [--radius 2km] | --area "Ciudad, Estado" | --estado Estado) [--provider todas] [--emails] [--out lugares.csv]
 
 `scrape` también acepta la ruta de un archivo local (PDF, HTML, CSV/TSV, JSON, Markdown, texto, XML).
 
@@ -234,6 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Radio alrededor de --near: 800, 800m o 2km (5km por defecto; máximo 50km)")
     pl.add_argument("--area", default=None,
                     help="Toda una ciudad o colonia (\"Aguascalientes, México\"): busca en su rectángulo completo")
+    pl.add_argument("--estado", default=None,
+                    help="Un estado de México entero (\"Aguascalientes\", \"Nuevo León\", \"CDMX\"): el DENUE "
+                         "por actividad en todo el estado y Google Maps zona por zona dentro de su contorno")
     pl.add_argument("--bbox", type=_checked(parse_bbox), default=None,
                     help="Rectángulo minLat,minLon,maxLat,maxLon en lugar de --near/--radius")
     pl.add_argument("--tag", action="append", default=[], type=_checked(parse_osm_tag),
@@ -243,10 +246,14 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--provider", choices=PLACES_PROVIDERS, default=None,
                     help="Fuente: auto (Google Places API si hay clave, DENUE si hay token, si no OpenStreetMap), "
                          "gmaps (Google Maps con navegador) o todas (todas juntas sin repetidos)")
+    pl.add_argument("--keep-all", action="store_true",
+                    help="No quitar los resultados que no parecen del giro (se marcan con relevant=false)")
+    pl.add_argument("--no-synonyms", action="store_true",
+                    help="Buscar solo la palabra escrita, sin los sinónimos del giro")
     pl.add_argument("--details", action="store_true",
                     help="Con gmaps/todas: abre la ficha de cada lugar para la dirección completa (más lento)")
     pl.add_argument("--max-time", type=float, default=None,
-                    help="Con gmaps/todas: segundos máximos para Google Maps (1200 por defecto)")
+                    help="Con gmaps/todas: segundos máximos para Google Maps (1200 por defecto; 2400 con --estado)")
     pl.add_argument("--emails", action="store_true",
                     help="Visita la web de cada negocio (y hasta 3 páginas de contacto) para buscar correos publicados")
     pl.add_argument("--out", type=_out_file, default=None, help="Guarda los lugares en un archivo .csv o .jsonl")
@@ -302,6 +309,7 @@ async def run(args) -> dict:
                 " ".join(args.query), near=args.near, limit=args.limit, provider=args.provider,
                 radius_m=args.radius, bbox=args.bbox, tags=args.tag, emails=args.emails,
                 use_cache=not args.no_cache, area=args.area, details=args.details, max_time=args.max_time,
+                estado=args.estado, keep_all=args.keep_all, synonyms=not args.no_synonyms,
             )
             if res.get("success") and args.out:
                 try:

@@ -212,17 +212,28 @@ inglés; si no reconoce la palabra, busca por nombre del negocio ("Oxxo"). `--ta
 La fuente se elige sola en este orden: Google (si hay clave), DENUE (si hay token y el lugar
 está en México) y OpenStreetMap. `--provider` fuerza una.
 
-Para cubrir una ciudad entera usa `--area`:
+Para cubrir una ciudad entera usa `--area`; para un estado de México completo, `--estado`:
 
 ```bash
 python cli.py places abogados --area "Aguascalientes, México" --limit 5000 --out abogados.csv
+python cli.py places abogados --estado Aguascalientes --limit 10000 --out abogados_estado.csv
 ```
+
+Con `--estado`, el DENUE se consulta por actividad en todo el estado (sin dividirlo en zonas) y
+Google Maps se recorre zona por zona dentro del contorno del estado; lo que cae en estados
+vecinos se descarta.
+
+Para unos 25 giros comunes (abogados, dentistas, farmacias, restaurantes, tiendas de abarrotes,
+talleres…) la herramienta busca también los sinónimos ("abogados" → "despacho jurídico",
+"notaría") y quita los resultados que no son del giro: en el DENUE según la clase de actividad
+oficial y en Google según la categoría o el nombre. `--keep-all` los conserva marcados con
+`relevant: false` y `--no-synonyms` busca solo la palabra escrita.
 
 | Fuente | Cómo activarla | Notas |
 |---|---|---|
 | [OpenStreetMap](https://www.openstreetmap.org/) | (por defecto) | Gratis y sin clave: [Nominatim](https://nominatim.org/) ubica `--near` y [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) busca los lugares (si una instancia está saturada prueba la siguiente). Datos bajo licencia [ODbL](https://www.openstreetmap.org/copyright): cita la fuente al compartirlos. Tiene menos teléfonos y webs que Google. |
 | Google Maps (web) | `--provider gmaps` | Sin clave. Lee la web pública con el navegador; ver el aviso de abajo. |
-| [DENUE del INEGI](https://www.inegi.org.mx/servicios/api_denue.html) | `INEGI_DENUE_TOKEN=...` | Solo México. Registro oficial de negocios: nombre, razón social, actividad, dirección, teléfono, correo, web y tamaño. Gratis: el token se pide en la página de la API con un correo. La API busca 5 km alrededor de un punto; las zonas mayores (`--radius`, `--bbox`, `--area`) se dividen solas en partes de 5 km, hasta 100. Cita la fuente según los términos de libre uso del INEGI. |
+| [DENUE del INEGI](https://www.inegi.org.mx/servicios/api_denue.html) | `INEGI_DENUE_TOKEN=...` | Solo México. Registro oficial de negocios: nombre, razón social, actividad, dirección, teléfono, correo, web y tamaño. Gratis: el token se pide en la página de la API con un correo. La API busca 5 km alrededor de un punto; las zonas mayores (`--radius`, `--bbox`, `--area`) se dividen solas en partes de 5 km, hasta 100; con `--estado` se consulta el estado entero por actividad SCIAN. Cita la fuente según los términos de libre uso del INEGI. |
 | [Google Places API (New)](https://developers.google.com/maps/documentation/places/web-service/text-search) | `GOOGLE_PLACES_API_KEY=...` | API oficial: añade calificación, número de reseñas y estado del negocio. Requiere un proyecto de Google Cloud con facturación; tiene una cuota gratuita mensual, revisa los precios. Hasta 60 resultados por búsqueda. |
 
 `--emails` visita la web de cada negocio y, si ahí no hay correo, hasta tres páginas de contacto

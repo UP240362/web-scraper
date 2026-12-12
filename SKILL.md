@@ -1,6 +1,6 @@
 ---
 name: web-scraper
-description: Convierte páginas web, PDFs y archivos locales (HTML, CSV, JSON, texto) en Markdown limpio, busca en la web, lista las URLs de un sitio y lo rastrea, y encuentra negocios y lugares cerca de una ciudad (Google Maps, DENUE del INEGI para México, Google Places API y OpenStreetMap, por separado o todas juntas sin repetidos) con teléfono, web y correos publicados, exportables a CSV. Úsala para buscar fuentes; para leer, resumir o extraer datos de una URL, de un archivo o de varias páginas de un sitio; o para listas de negocios de una zona.
+description: Convierte páginas web, PDFs y archivos locales (HTML, CSV, JSON, texto) en Markdown limpio, busca en la web, lista las URLs de un sitio y lo rastrea, y encuentra negocios y lugares de una ciudad o de un estado de México entero (Google Maps, DENUE del INEGI para México, Google Places API y OpenStreetMap, por separado o todas juntas sin repetidos) con teléfono, web y correos publicados, exportables a CSV. Úsala para buscar fuentes; para leer, resumir o extraer datos de una URL, de un archivo o de varias páginas de un sitio; o para listas de negocios de una zona.
 ---
 
 # Web scraper
@@ -277,6 +277,7 @@ python cli.py places cafeterías --near "Aguascalientes, México" --radius 2km -
 python cli.py places dentistas --near "Coyoacán, Ciudad de México" --emails --out dentistas.csv
 python cli.py places --tag shop=car_repair --near "León, Guanajuato"
 python cli.py places abogados --area "Aguascalientes, México" --limit 5000 --out abogados.csv
+python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --out abogados.csv
 ```
 
 Devuelve `places`, cada uno con `position`, `name`, `category`, `address`, `phone`, `website`,
@@ -289,14 +290,34 @@ DENUE, `legal_name` (razón social) y `staff` (personal ocupado).
 | `--near "lugar"` | — | Dónde buscar: ciudad, colonia o dirección. Obligatorio con OpenStreetMap salvo que uses `--bbox` |
 | `--radius` | 5km | Radio alrededor de `--near`: `800`, `800m`, `2km` (máximo 50km) |
 | `--area "ciudad"` | — | Toda una ciudad o colonia: busca en su rectángulo completo (según OpenStreetMap). No se combina con `--near`, `--radius` ni `--bbox` |
+| `--estado "nombre"` | — | Un estado de México entero ("Aguascalientes", "Nuevo León", "CDMX"). El DENUE se consulta por actividad en todo el estado y Google Maps zona por zona dentro de su contorno; lo que cae en estados vecinos se descarta. No se combina con `--area`, `--near`, `--radius` ni `--bbox` |
 | `--bbox` | — | Rectángulo `minLat,minLon,maxLat,maxLon` en lugar de `--near`/`--radius` |
 | `--tag clave=valor` | — | Categoría exacta de OpenStreetMap (repetible), p. ej. `amenity=dentist`, `shop=car_repair` |
-| `--limit N` | 20 | Máximo de lugares (OSM hasta 200, DENUE hasta 5000, Google hasta 60) |
+| `--limit N` | 20 | Máximo de lugares (OSM hasta 200, Google API hasta 60, DENUE y `todas` hasta 10000, `gmaps` hasta 5000) |
 | `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados; respeta robots.txt, sin navegador |
 | `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel) o `.jsonl`; responde `saved_to` |
 | `--provider` | auto | `osm`, `denue`, `google`, `gmaps` (Google Maps con navegador) o `todas` |
 | `--details` | no | Con `gmaps`/`todas`: abre la ficha de cada lugar de Google Maps para la dirección completa (más lento) |
-| `--max-time S` | 1200 | Con `gmaps`/`todas`: tiempo máximo para Google Maps; al pasarlo devuelve lo reunido con `partial: true` |
+| `--max-time S` | 1200 | Con `gmaps`/`todas`: tiempo máximo para Google Maps (2400 con `--estado`); al pasarlo devuelve lo reunido con `partial: true` |
+| `--keep-all` | no | No quitar los resultados que no parecen del giro: se dejan con `relevant: false` |
+| `--no-synonyms` | no | Buscar solo la palabra escrita, sin los sinónimos del giro |
+
+**Giros conocidos, sinónimos y relevancia.** Para unos 25 giros comunes (abogados, notarías,
+dentistas, médicos, contadores, farmacias, cafeterías, restaurantes, taquerías, tiendas de
+abarrotes, talleres, estéticas, gimnasios, veterinarias, hoteles, inmobiliarias, gasolineras,
+ferreterías, papelerías, ropa, panaderías, carnicerías, psicólogos, arquitectos) la respuesta trae
+`topic` y la herramienta:
+
+- busca también sus sinónimos ("abogados" → "despacho jurídico" y "notaría" en Google Maps;
+  "bufetes", "notarías" y "trámites legales" en el DENUE);
+- con `--estado`, pide al DENUE la clase o rama SCIAN del giro (abogados = rama 5411: bufetes,
+  notarías y trámites legales);
+- quita lo que no es del giro: en el DENUE decide la clase de actividad oficial (una "Notaría
+  parroquial" no es notaría); en Google, que la categoría o el nombre lo mencionen (fuera
+  "Fiscalía pública", "Contable"…). `filtered_out` dice cuántos se quitaron y `warning`, de qué
+  categorías. Si el usuario quiere revisarlos, repite con `--keep-all`.
+
+Con un giro no reconocido ("Oxxo", "plomeros") se busca la palabra tal cual y no se filtra nada.
 
 La fuente se elige sola (`auto`):
 
@@ -308,8 +329,9 @@ La fuente se elige sola (`auto`):
    palabras en el nombre, la razón social y la actividad, y para palabras comunes añade la que usa
    el DENUE ("abogados" → "bufetes"; lo avisa en `warning`). La API solo busca 5 km alrededor de
    un punto, así que las zonas mayores se dividen solas en partes (`tiles` dice cuántas) y se juntan
-   sin repetidos; el tope es 100 partes, de sobra para una ciudad pero no para un estado entero. En
-   modo auto, con un lugar fuera de México se usa OpenStreetMap.
+   sin repetidos; el tope es 100 partes, de sobra para una ciudad. Para un estado entero usa
+   `--estado`, que consulta el estado completo de una vez. En modo auto, con un lugar fuera de
+   México se usa OpenStreetMap.
 
    **Para "todos los negocios de una ciudad"** usa `--area "Ciudad, Estado" --limit 5000 --out
    archivo.csv`: el resultado puede tener cientos de filas, así que no lo leas entero en el
@@ -332,7 +354,9 @@ espera un minuto, reduce `--radius` y repite.
 ### Google Maps y todas las fuentes
 
 **Cuando el usuario quiera "todos" los negocios** de un tipo en una ciudad, usa
-`--provider todas --area "Ciudad, Estado" --limit 10000 --out archivo.csv`. Consulta a la vez
+`--provider todas --area "Ciudad, Estado" --limit 10000 --out archivo.csv`; si dice "en
+Aguascalientes" sin aclarar, o pide el estado, usa `--estado Aguascalientes` (incluye todos los
+municipios; la ciudad sola deja fuera a los de los otros municipios). Consulta a la vez
 Google Maps, el DENUE (si hay token), Google Places API (si hay clave) y OpenStreetMap, y une los
 resultados sin repetidos: cada lugar trae `sources` (de qué fuentes salió), `ids` y, si los nombres
 difieren, `other_names`. Dos registros se toman como el mismo negocio si comparten teléfono y están
@@ -342,7 +366,8 @@ herramienta lo permite.
 
 `--provider gmaps` lee la web pública de Google Maps con el navegador. Cada búsqueda muestra como
 mucho ~120 lugares, así que si la lista se llena, la zona se divide en cuatro y se repite (hasta
-150 búsquedas; `searches` dice cuántas). De cada ficha saca nombre, categoría, dirección corta,
+400 búsquedas, contando las de los sinónimos; `searches` dice cuántas). Un estado entero puede
+tardar más de media hora. De cada ficha saca nombre, categoría, dirección corta,
 teléfono, web, calificación y reseñas; con `--details` abre cada ficha para la dirección completa.
 Ten en cuenta:
 
