@@ -9,6 +9,9 @@ Modos:
   - scrape: una URL a Markdown + metadatos + enlaces (HTML, PDF, JSON o texto).
   - map:    lista URLs de un sitio (robots.txt, sitemap.xml, enlaces de la portada).
   - crawl:  recorrido BFS con profundidad, límite, filtros, concurrencia y tiempo máximo.
+  - search: búsqueda web (SearXNG, Brave Search API o DuckDuckGo) y lectura opcional de resultados.
+
+scrape también lee archivos locales: PDF, HTML, CSV/TSV, JSON, Markdown, texto y XML.
 
 Compatible con Windows, macOS y Linux. Requiere Python 3.10+.
 """
@@ -1049,6 +1052,229 @@ def paginate(text: str, offset: int, max_chars: int = 0, expected_hash: str | No
 
 
 # --------------------------------------------------------------------------- #
+# Archivos locales
+# --------------------------------------------------------------------------- #
+
+_URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
+_LOCAL_PATH_SHAPE = re.compile(r"^(?:[a-z]:[\\/]|\\\\|/(?!/)|\.{1,2}[\\/]|~[\\/]?)", re.I)
+_LOCAL_KINDS = {
+    ".pdf": "pdf", ".html": "html", ".htm": "html", ".xhtml": "html",
+    ".json": "json", ".geojson": "json", ".csv": "csv", ".tsv": "csv",
+    ".md": "text", ".markdown": "text", ".txt": "text", ".text": "text", ".rst": "text",
+    ".xml": "text", ".rss": "text", ".atom": "text", ".yaml": "text", ".yml": "text",
+    ".toml": "text", ".ini": "text", ".log": "text", ".jsonl": "text", ".ndjson": "text",
+}
+MAX_CSV_CELL = 500   # caracteres por celda en la tabla Markdown
+
+
+def local_path(target: str) -> Path | None:
+    """Ruta del archivo local si `target` es `file://...` o una ruta que existe en el disco; None
+    si es una URL web. Con `file://` devuelve la ruta aunque no exista (el error lo da read_local)."""
+    target = (target or "").strip()
+    if target.lower().startswith("file:"):
+        from urllib.request import url2pathname
+
+        p = urlparse(target)
+        if p.netloc and p.netloc.lower() != "localhost":
+            return Path("//" + p.netloc + url2pathname(unquote(p.path)))   # recurso compartido UNC
+        return Path(url2pathname(unquote(p.path)))
+    if not target or _URL_SCHEME.match(target):
+        return None
+    try:
+        p = Path(target).expanduser()
+        # Lo que existe en el disco, o tiene forma de ruta (C:\..., /..., ./..., ~/...), se trata como
+        # archivo aunque no exista, para dar un error claro en lugar de «URL inválida»
+        if p.exists() or _LOCAL_PATH_SHAPE.match(target):
+            return p
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _csv_to_markdown(text: str, delimiter: str | None) -> tuple[str, dict]:
+    import csv
+    import io
+
+    sample = text[:20_000]
+    if delimiter is None:
+        try:
+            delimiter = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+        except csv.Error:
+            delimiter = ","
+    rows = [r for r in csv.reader(io.StringIO(text), delimiter=delimiter) if any(c.strip() for c in r)]
+    if not rows:
+        return "", {"rows": 0, "columns": 0}
+    width = max(len(r) for r in rows)
+
+    def cell(c: str) -> str:
+        c = " ".join(c.split()).replace("|", "\\|")
+        return c if len(c) <= MAX_CSV_CELL else c[:MAX_CSV_CELL] + "…"
+
+    lines = []
+    for i, r in enumerate(rows):
+        lines.append("| " + " | ".join(cell(c) for c in r + [""] * (width - len(r))) + " |")
+        if i == 0:
+            lines.append("|" + " --- |" * width)
+    return "\n".join(lines), {"rows": len(rows) - 1, "columns": width, "delimiter": delimiter}
+
+
+def read_local(path: Path, only_main_content: bool = True, max_bytes: int = MAX_BYTES) -> dict:
+    """Convierte un archivo del disco (PDF, HTML, CSV/TSV, JSON, Markdown, texto, XML...) al mismo
+    formato que scrape. Nunca lanza excepciones."""
+    shown = str(path)
+    out: dict = {"success": False, "path": shown, "method": "local"}
+    try:
+        path = path.resolve()
+        out["path"] = str(path)
+        out["final_url"] = path.as_uri()
+        if not path.is_file():
+            out["error"] = "El archivo no existe o no es un archivo normal." if not path.exists() \
+                else "La ruta es una carpeta, no un archivo."
+            return out
+        size = path.stat().st_size
+        if size > max_bytes:
+            out["error"] = f"El archivo pesa {size} bytes; el límite es {max_bytes} (SCRAPER_MAX_BYTES)."
+            return out
+        data = path.read_bytes()
+    except OSError as e:
+        out["error"] = f"No se pudo leer el archivo: {e}"
+        return out
+
+    import mimetypes
+
+    out["content_type"] = mimetypes.guess_type(path.name)[0] or ""
+    ext = path.suffix.lower()
+    kind = "pdf" if data[:5] == b"%PDF-" else _LOCAL_KINDS.get(ext) or classify("", data)
+    meta: dict = {"title": path.name, "file_size": size}
+    try:
+        if kind == "pdf":
+            markdown, pdf_meta = pdf_to_markdown(data)
+            out.update(success=True, markdown=markdown, metadata={**meta, **pdf_meta},
+                       links=[], external_links=[])
+        elif kind == "binary":
+            out["error"] = (f"Tipo de archivo no soportado ({ext or 'sin extensión'}): se aceptan PDF, HTML, "
+                            "CSV/TSV, JSON, Markdown, texto y XML. Guarda los .docx/.xlsx como PDF o CSV.")
+        elif kind == "html":
+            conv = convert_html(decode_body(data), out["final_url"], only_main_content)
+            if conv["blocked"]:
+                out["error"] = "El archivo es una página guardada de un muro anti-bots/captcha, sin contenido."
+            else:
+                conv["metadata"] = {**meta, **conv["metadata"]}
+                out.update(success=True, **{k: v for k, v in conv.items() if k not in ("spa", "blocked")})
+        else:
+            text = decode_body(data).replace("\r\n", "\n").replace("\r", "\n")
+            if kind == "csv":
+                text, table = _csv_to_markdown(text, "\t" if ext == ".tsv" else None)
+                meta.update(table)
+            elif kind == "json":
+                with contextlib.suppress(ValueError):
+                    text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+            out.update(success=True, markdown=text.strip(), metadata=meta, links=[], external_links=[])
+    except Exception as e:  # noqa: BLE001 - un archivo corrupto no debe tumbar la llamada
+        out["error"] = f"No se pudo convertir el archivo: {type(e).__name__}: {e}"
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Búsqueda web
+# --------------------------------------------------------------------------- #
+
+SEARCH_PROVIDERS = ("auto", "searxng", "brave", "duckduckgo")
+MAX_SEARCH_RESULTS = 50
+MAX_SEARCH_SCRAPE = 10
+BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
+DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/"
+SEARCH_SETUP_HINT = (
+    "Configura un buscador con API: SCRAPER_SEARXNG_URL=https://tu-instancia-searxng (sin clave; "
+    "la instancia debe tener activado format=json) o BRAVE_API_KEY=tu-clave (API de Brave Search).")
+
+
+def search_provider(requested: str | None = None, env: dict | None = None) -> str:
+    """'auto' elige SearXNG si SCRAPER_SEARXNG_URL está definida, después Brave si hay BRAVE_API_KEY
+    y, si no, DuckDuckGo (sin clave, pero puede pedir verificación anti-bots)."""
+    env = os.environ if env is None else env
+    p = (requested or env.get("SCRAPER_SEARCH_PROVIDER") or "auto").strip().lower()
+    if p not in SEARCH_PROVIDERS:
+        raise ValueError(f"buscador desconocido {p!r}; usa uno de: {', '.join(SEARCH_PROVIDERS)}")
+    if p != "auto":
+        return p
+    if env.get("SCRAPER_SEARXNG_URL"):
+        return "searxng"
+    if env.get("BRAVE_API_KEY"):
+        return "brave"
+    return "duckduckgo"
+
+
+def _primary_lang(accept_lang: str) -> tuple[str, str]:
+    """('es', 'MX') a partir de 'es-MX,es;q=0.9'. La región puede venir vacía."""
+    tag = (accept_lang or "").split(",")[0].split(";")[0].strip()
+    lang, _, region = tag.partition("-")
+    return lang.lower(), region.upper() if len(region) == 2 else ""
+
+
+def _search_hit(url: str | None, title: str | None, snippet: str | None, **extra) -> dict | None:
+    u = clean_url(url or "")
+    if not u:
+        return None
+    hit = {"title": " ".join((title or "").split()), "url": u, "snippet": " ".join((snippet or "").split())}
+    hit.update({k: v for k, v in extra.items() if v})
+    return hit
+
+
+def _unwrap_duckduckgo(href: str) -> str:
+    """Los enlaces de DuckDuckGo pasan por //duckduckgo.com/l/?uddg=<destino>."""
+    full = urljoin("https://duckduckgo.com/", href or "")
+    p = urlparse(full)
+    if p.hostname and p.hostname.endswith("duckduckgo.com") and p.path.startswith("/l/"):
+        target = dict(parse_qsl(p.query)).get("uddg")
+        if target:
+            return target
+    return full
+
+
+def parse_duckduckgo(html: str) -> tuple[list[dict], bool]:
+    """(resultados, bloqueado). Ignora los anuncios."""
+    soup = _soup(html)
+    hits = []
+    for div in soup.select(".result"):
+        if "result--ad" in (div.get("class") or []):
+            continue
+        a = div.select_one("a.result__a")
+        if a is None:
+            continue
+        sn = div.select_one(".result__snippet")
+        hit = _search_hit(_unwrap_duckduckgo(a.get("href", "")), a.get_text(" ", strip=True),
+                          sn.get_text(" ", strip=True) if sn else "")
+        if hit:
+            hits.append(hit)
+    challenged = not hits and bool(soup.select('form[action*="anomaly"]') or "anomaly-modal" in html)
+    return hits, challenged
+
+
+def parse_brave(data: dict) -> tuple[list[dict], bool]:
+    """(resultados, hay_más)."""
+    web = (data or {}).get("web") or {}
+    hits = [h for h in (
+        _search_hit(r.get("url"), r.get("title"), _strip_tags(r.get("description")),
+                    published=r.get("page_age") or r.get("age"))
+        for r in web.get("results") or []) if h]
+    more = bool(((data or {}).get("query") or {}).get("more_results_available"))
+    return hits, more
+
+
+def parse_searxng(data: dict) -> list[dict]:
+    return [h for h in (
+        _search_hit(r.get("url"), r.get("title"), r.get("content"),
+                    published=r.get("publishedDate"), engine=r.get("engine"))
+        for r in (data or {}).get("results") or []) if h]
+
+
+def _strip_tags(text: str | None) -> str:
+    """Brave marca las coincidencias con <strong>; se quitan las etiquetas y entidades."""
+    return html_lib.unescape(re.sub(r"<[^>]+>", "", text or ""))
+
+
+# --------------------------------------------------------------------------- #
 # Motor
 # --------------------------------------------------------------------------- #
 
@@ -1636,9 +1862,17 @@ class Scraper:
 
     async def _scrape(self, url, render_js, only_main_content, wait_for, wait_ms, screenshot_path, use_cache,
                       actions=None):
+        local = local_path(url)
+        if local is not None:
+            out = {"url": url, **await asyncio.to_thread(read_local, local, only_main_content, self.max_bytes)}
+            if render_js or wait_for or wait_ms or screenshot_path or actions:
+                out["warning"] = ("--js, --wait-for, --wait-ms, --screenshot y --actions no se aplican a "
+                                  "archivos locales; se ignoraron.")
+            return out
         target = clean_url(url)
         if not target:
-            return {"success": False, "url": url, "error": "URL inválida (solo http/https)"}
+            return {"success": False, "url": url,
+                    "error": "URL inválida (solo http/https) y no existe un archivo con esa ruta"}
         key = self._cache_key(target, render_js, only_main_content, wait_for, wait_ms, actions)
         if use_cache and not screenshot_path:
             cached = self.cache.get(key)
@@ -2156,6 +2390,162 @@ class Scraper:
                     json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             summary["out_dir"] = str(out_path.resolve())
         return summary
+
+    # ---------- Búsqueda ----------
+    async def search(self, query: str, limit: int = 10, page: int = 1, provider: str | None = None,
+                     site: str | None = None, scrape_results: int = 0, only_main_content: bool = True,
+                     render_js: bool | None = None, page_chars: int = 2000, use_cache: bool = True) -> dict:
+        """Busca en la web y devuelve título, URL y resumen de cada resultado. Con scrape_results=N
+        además lee las N primeras páginas (los primeros page_chars caracteres de cada una).
+        Nunca lanza excepciones."""
+        query = " ".join((query or "").split())
+        out: dict = {"success": False, "query": query}
+        if not query:
+            out["error"] = "La búsqueda está vacía."
+            return out
+        try:
+            prov = search_provider(provider)
+        except ValueError as e:
+            out["error"] = str(e)
+            return out
+        limit = max(1, min(int(limit), MAX_SEARCH_RESULTS))
+        page = max(1, int(page))
+        q = f"{query} site:{site.strip()}" if site and site.strip() else query
+        out.update(provider=prov, page=page)
+        lang, region = _primary_lang(self.headers["Accept-Language"])
+        endpoint = os.environ.get("SCRAPER_SEARXNG_URL", "") if prov == "searxng" else ""
+        key = "search:" + json.dumps([prov, endpoint, q, page, limit, lang, region])
+
+        res = self.cache.get(key) if use_cache else None
+        if res is not None:
+            out["cached"] = True
+        else:
+            try:
+                res = await self._search_once(prov, q, page, limit, lang, region)
+            except httpx.HTTPError as e:
+                res = {"error": f"No se pudo consultar {prov}: {type(e).__name__}: {e}"}
+            except ValueError:   # respuesta que no es JSON (p. ej. una página de error del proxy)
+                res = {"error": f"{prov} no devolvió JSON válido; revisa la dirección o la clave configuradas."}
+            if not res.get("error") and use_cache:
+                self.cache.set(key, res)
+        if res.get("error"):
+            out["error"] = res["error"]
+            if res.get("blocked"):
+                out["blocked"] = True
+            return out
+
+        seen: set[str] = set()
+        hits = []
+        for h in res.get("results", []):
+            k = dedupe_key(h["url"])
+            if k not in seen:
+                seen.add(k)
+                hits.append({"position": len(hits) + 1, **h})
+            if len(hits) >= limit:
+                break
+        out.update(success=True, results_total=len(hits))
+        if res.get("more") and hits:
+            out["next_page"] = page + 1
+        warnings = [res["warning"]] if res.get("warning") else []
+        if not hits:
+            warnings.append("Sin resultados: prueba con otras palabras, sin --site o con otro --lang.")
+
+        n = max(0, min(int(scrape_results), MAX_SEARCH_SCRAPE, len(hits)))
+        if int(scrape_results) > MAX_SEARCH_SCRAPE:
+            warnings.append(f"--scrape se limitó a {MAX_SEARCH_SCRAPE} páginas.")
+        if n:
+            sem = asyncio.Semaphore(3)
+
+            async def read(hit: dict) -> None:
+                async with sem:
+                    r = await self.scrape(hit["url"], render_js=render_js,
+                                          only_main_content=only_main_content, use_cache=use_cache)
+                hit["final_url"] = r.get("final_url") or hit["url"]
+                hit["method"] = r.get("method")
+                if not r.get("success"):
+                    hit["scrape_error"] = r.get("error") or "Error desconocido"
+                    return
+                text = r.get("markdown") or ""
+                hit["markdown_chars"] = len(text)
+                hit["truncated"] = page_chars > 0 and len(text) > page_chars
+                hit["markdown"] = text[:page_chars] if page_chars > 0 else ""
+
+            await asyncio.gather(*(read(h) for h in hits[:n]))
+            out["pages_scraped"] = sum(1 for h in hits[:n] if "markdown" in h)
+        if warnings:
+            out["warning"] = " ".join(warnings)
+        out["results"] = hits
+        return out
+
+    async def _search_once(self, prov: str, q: str, page: int, limit: int, lang: str, region: str) -> dict:
+        """Una consulta al buscador: {"results": [...], "more": bool} o {"error": ...}. El buscador lo
+        configura el usuario (no viene de una página), así que no pasa por el filtro anti-SSRF: una
+        instancia SearXNG propia suele estar en localhost."""
+        headers = {"User-Agent": self.headers["User-Agent"],
+                   "Accept-Language": self.headers["Accept-Language"]}
+        async with httpx.AsyncClient(timeout=self.timeout, headers=headers, follow_redirects=True,
+                                     verify=_ssl_context()) as client:
+            if prov == "searxng":
+                base = os.environ.get("SCRAPER_SEARXNG_URL", "").strip().rstrip("/")
+                if not base:
+                    return {"error": "Falta SCRAPER_SEARXNG_URL con la dirección de la instancia SearXNG."}
+                if base.endswith("/search"):
+                    base = base[: -len("/search")]
+                params = {"q": q, "format": "json", "pageno": page}
+                if lang:
+                    params["language"] = f"{lang}-{region}" if region else lang
+                r = await client.get(base + "/search", params=params, headers={"Accept": "application/json"})
+                if r.status_code == 403:
+                    return {"error": "La instancia SearXNG no permite format=json: actívalo en settings.yml "
+                                     "(search: formats: [html, json]) o usa otra instancia."}
+                if r.status_code == 429:
+                    return {"error": "La instancia SearXNG limitó las peticiones (429); espera o usa otra."}
+                r.raise_for_status()
+                hits = parse_searxng(r.json())
+                return {"results": hits, "more": bool(hits)}
+
+            if prov == "brave":
+                api_key = os.environ.get("BRAVE_API_KEY", "").strip()
+                if not api_key:
+                    return {"error": "Falta BRAVE_API_KEY con la clave de la API de Brave Search."}
+                if page > 10:
+                    return {"error": "La API de Brave Search solo da hasta 10 páginas de resultados."}
+                params = {"q": q, "count": min(limit, 20), "offset": page - 1}
+                if lang:
+                    params["search_lang"] = lang
+                if region:
+                    params["country"] = region
+                hdrs = {"Accept": "application/json", "X-Subscription-Token": api_key}
+                r = await client.get(BRAVE_ENDPOINT, params=params, headers=hdrs)
+                if r.status_code == 422 and (lang or region):   # idioma o país no admitidos
+                    params.pop("search_lang", None)
+                    params.pop("country", None)
+                    r = await client.get(BRAVE_ENDPOINT, params=params, headers=hdrs)
+                if r.status_code in (401, 403):
+                    return {"error": "Brave rechazó la clave (BRAVE_API_KEY no válida o sin permisos)."}
+                if r.status_code == 429:
+                    return {"error": "Se alcanzó el límite de la API de Brave Search (429); espera o revisa tu plan."}
+                r.raise_for_status()
+                hits, more = parse_brave(r.json())
+                out = {"results": hits, "more": more and page < 10}
+                if limit > 20:
+                    out["warning"] = "Brave devuelve como máximo 20 resultados por página; usa --page."
+                return out
+
+            # DuckDuckGo (versión HTML, sin JavaScript): sin clave, pero bloquea clientes automáticos a menudo
+            if page > 1:
+                return {"error": "Con DuckDuckGo solo está disponible la primera página. " + SEARCH_SETUP_HINT}
+            data = {"q": q, "kl": f"{region.lower()}-{lang}" if lang and region else "wt-wt"}
+            r = await client.post(DUCKDUCKGO_ENDPOINT, data=data,
+                                  headers={"Referer": "https://html.duckduckgo.com/"})
+            if r.status_code >= 400 and r.status_code != 403:
+                r.raise_for_status()
+            hits, challenged = parse_duckduckgo(r.text)
+            if challenged or r.status_code == 403:
+                return {"error": "DuckDuckGo respondió con una verificación anti-bots en lugar de resultados "
+                                 "(suele bloquear a clientes automáticos). " + SEARCH_SETUP_HINT,
+                        "blocked": True}
+            return {"results": hits, "more": False}
 
 
 # --------------------------------------------------------------------------- #

@@ -4,8 +4,11 @@ Interfaz de línea de comandos para agentes. Siempre imprime JSON por stdout.
   python cli.py scrape URL [--offset N] [--max-tokens N | --max-chars N] [--js|--no-js] [--full] ...
   python cli.py map URL [--search "palabras"] [--limit N]
   python cli.py crawl URL [--max-depth N] [--max-pages N] [--include REGEX] [--exclude REGEX] [--max-time S] ...
+  python cli.py search "palabras" [--limit N] [--site dominio] [--scrape N] [--provider searxng|brave|duckduckgo]
 
-Atajo: `python cli.py URL` equivale a `python cli.py scrape URL`.
+`scrape` también acepta la ruta de un archivo local (PDF, HTML, CSV/TSV, JSON, Markdown, texto, XML).
+
+Atajo: `python cli.py URL` (o una ruta de archivo) equivale a `python cli.py scrape URL`.
 Código de salida: 0 si success=true, 1 si hubo error (el JSON trae "error").
 """
 
@@ -19,9 +22,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from scraper import DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, Scraper, accept_language, paginate, parse_actions, parse_since  # noqa: E402
+from scraper import (DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, MAX_SEARCH_RESULTS, MAX_SEARCH_SCRAPE,  # noqa: E402
+                     SEARCH_PROVIDERS, Scraper, accept_language, local_path, paginate, parse_actions,
+                     parse_since)
 
-COMMANDS = {"scrape", "map", "crawl"}
+COMMANDS = {"scrape", "map", "crawl", "search"}
 
 
 class ArgumentError(Exception):
@@ -84,12 +89,25 @@ def _concurrency(value: str) -> int:
     return n
 
 
+def _bounded(lo: int, hi: int):
+    def check(value: str) -> int:
+        try:
+            n = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"no es un entero: {value!r}") from None
+        if not lo <= n <= hi:
+            raise argparse.ArgumentTypeError(f"debe estar entre {lo} y {hi}")
+        return n
+    return check
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = JsonArgumentParser(prog="cli.py", description="web-scraper: web y PDFs a Markdown para LLMs.")
     sub = p.add_subparsers(dest="command", required=True)
 
-    def common(sp):
-        sp.add_argument("url", help="URL objetivo (http/https)")
+    def common(sp, target=True):
+        if target:
+            sp.add_argument("url", help="URL objetivo (http/https)")
         sp.add_argument("--timeout", type=float, default=20.0, help="Timeout HTTP en segundos (20)")
         sp.add_argument("--cache-ttl", type=int, default=3600, help="Segundos de vida de la caché; 0 la desactiva (3600)")
         sp.add_argument("--no-cache", action="store_true", help="Ignora la caché y descarga de nuevo")
@@ -99,8 +117,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Idioma pedido al sitio: 'en', 'pt-BR' o un Accept-Language completo "
                              "(por defecto SCRAPER_ACCEPT_LANGUAGE o español de México)")
 
-    s = sub.add_parser("scrape", help="Una URL (HTML o PDF) a Markdown limpio")
-    common(s)
+    s = sub.add_parser("scrape", help="Una URL o un archivo local (HTML, PDF, CSV, JSON...) a Markdown limpio")
+    s.add_argument("url", help="URL (http/https) o ruta de un archivo local (también file://...)")
+    common(s, target=False)
     js = s.add_mutually_exclusive_group()
     js.add_argument("--js", action="store_true", help="Forzar navegador (Playwright)")
     js.add_argument("--no-js", action="store_true", help="Nunca usar navegador")
@@ -158,6 +177,24 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Caracteres de Markdown por página en el JSON (2000; 0 = ninguno)")
     c.add_argument("--max-time", type=float, default=None,
                    help="Tiempo máximo total en segundos; al agotarse devuelve lo rastreado (partial=true)")
+
+    q = sub.add_parser("search", help="Busca en la web: título, URL y resumen de cada resultado")
+    q.add_argument("query", nargs="+", help="Palabras a buscar")
+    common(q, target=False)
+    q.add_argument("--limit", type=_bounded(1, MAX_SEARCH_RESULTS), default=10,
+                   help=f"Máximo de resultados (10; hasta {MAX_SEARCH_RESULTS})")
+    q.add_argument("--page", type=_bounded(1, 100), default=1, help="Página de resultados; usa next_page (1)")
+    q.add_argument("--site", help="Solo resultados de este dominio (añade site:dominio)")
+    q.add_argument("--provider", choices=SEARCH_PROVIDERS, default=None,
+                   help="Buscador (auto = SCRAPER_SEARXNG_URL > BRAVE_API_KEY > duckduckgo)")
+    q.add_argument("--scrape", type=_bounded(0, MAX_SEARCH_SCRAPE), default=0, metavar="N",
+                   help=f"Lee también las N primeras páginas encontradas (0; hasta {MAX_SEARCH_SCRAPE})")
+    q.add_argument("--page-chars", type=_non_negative, default=2000,
+                   help="Caracteres de Markdown por página leída con --scrape (2000; 0 = ninguno)")
+    q.add_argument("--full", action="store_true", help="Con --scrape: página completa, no solo el contenido principal")
+    qjs = q.add_mutually_exclusive_group()
+    qjs.add_argument("--js", action="store_true", help="Con --scrape: forzar navegador")
+    qjs.add_argument("--no-js", action="store_true", help="Con --scrape: nunca usar navegador")
     return p
 
 
@@ -198,6 +235,13 @@ async def run(args) -> dict:
                 # El Markdown va al final para que los metadatos se lean primero
                 res = {**res, **{k: v for k, v in page.items() if k != "markdown"}, "markdown": page["markdown"]}
             return res
+        if args.command == "search":
+            return await s.search(
+                " ".join(args.query), limit=args.limit, page=args.page, provider=args.provider,
+                site=args.site, scrape_results=args.scrape, only_main_content=not args.full,
+                render_js=True if args.js else (False if args.no_js else None),
+                page_chars=args.page_chars, use_cache=not args.no_cache,
+            )
         if args.command == "map":
             return await s.map(args.url, search=args.search, limit=args.limit,
                                include_subdomains=args.subdomains, use_sitemap=not args.no_sitemap,
@@ -222,7 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Atajo: `cli.py URL` o `cli.py --js URL` equivalen a `cli.py scrape ...`
     if argv and argv[0] not in ("-h", "--help") and not any(a in COMMANDS for a in argv) and (
-            not argv[0].startswith("-") or any(a.startswith(("http://", "https://")) for a in argv)):
+            not argv[0].startswith("-") or any(a.startswith(("http://", "https://", "file:")) for a in argv)
+            or any(not a.startswith("-") and local_path(a) is not None for a in argv)):
         argv.insert(0, "scrape")
     try:
         args = build_parser().parse_args(argv)

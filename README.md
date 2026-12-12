@@ -4,14 +4,16 @@
 [![licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
-Convierte páginas web y PDFs en **Markdown limpio para un LLM**, lista las URLs de un sitio y lo
-rastrea. Es una herramienta de línea de comandos que siempre imprime **un único objeto JSON** por
+Convierte páginas web, PDFs y archivos locales en **Markdown limpio para un LLM**, busca en la
+web, lista las URLs de un sitio y lo rastrea. Es una herramienta de línea de comandos que siempre imprime **un único objeto JSON** por
 stdout, pensada para que la use un agente (por ejemplo, como *skill* de Claude Code) o un script.
 
 ```powershell
 python cli.py https://ejemplo.com/articulo                  # una página → Markdown
 python cli.py map https://ejemplo.com --search precios      # qué URLs tiene el sitio
 python cli.py crawl https://docs.ejemplo.com --max-pages 30 --out-dir rastreo
+python cli.py search "ley federal del trabajo vacaciones" --limit 5
+python cli.py C:\Users\ana\Documents\ventas.csv              # archivo local → tabla Markdown
 ```
 
 ## Qué hace
@@ -25,6 +27,11 @@ python cli.py crawl https://docs.ejemplo.com --max-pages 30 --out-dir rastreo
 - **Paginación por tokens**: entrega ventanas de unos 4000 tokens estimados (cortadas en un
   párrafo) con `next_offset` para seguir leyendo, y dice cuántos tokens tiene el documento entero.
   La estimación está calibrada para 19 idiomas, código, emojis y base64, sin dependencias.
+- **Búsqueda web** (`search`): título, URL y resumen de cada resultado, con filtro por sitio y
+  lectura opcional de las primeras páginas (`--scrape 3`). Usa una instancia de SearXNG o la API
+  de Brave Search si las configuras; si no, intenta DuckDuckGo.
+- **Archivos locales**: `scrape` acepta una ruta en lugar de una URL y lee PDF, HTML, CSV/TSV
+  (como tabla Markdown), JSON, Markdown, texto y XML, sin red ni caché.
 - **Acciones en la página**: clic, escribir, teclas, scroll infinito y esperas antes de extraer
   (`--actions`), para contenido que solo aparece al interactuar.
 - **Mapa del sitio**: lee `robots.txt` y los sitemaps (índices y `.gz` incluidos) sin descargar
@@ -161,6 +168,40 @@ Guarda cada página como `.md` en `rastreo/` junto con `index.json` e `index.jso
 con un resumen: páginas rastreadas y fallidas, URLs pendientes, las saltadas por `robots.txt` y
 un extracto de cada página con su estimación de tokens.
 
+### search: buscar en la web
+
+```powershell
+python cli.py search "asyncio timeout" --site docs.python.org --limit 5
+python cli.py search "precio del litio 2026" --scrape 3 --page-chars 1500
+```
+
+Devuelve `results` con `position`, `title`, `url` y `snippet` (y `published` si el buscador lo
+da); `next_page` si hay más. Con `--scrape N` lee además las N primeras páginas y añade a cada
+resultado un extracto de su Markdown.
+
+El buscador se elige con variables de entorno, en este orden:
+
+| Buscador | Cómo activarlo | Notas |
+|---|---|---|
+| [SearXNG](https://docs.searxng.org/) | `SCRAPER_SEARXNG_URL=http://localhost:8888` | Sin clave. Metabuscador libre que puedes alojar tú (por ejemplo con Docker); la instancia debe tener `format=json` activado en `settings.yml`. |
+| [Brave Search API](https://brave.com/search/api/) | `BRAVE_API_KEY=...` | Índice propio, API oficial. Requiere registrarse; revisa su plan y límites. |
+| DuckDuckGo | (por defecto) | Sin clave, pero suele responder con una verificación anti-bots a los clientes automáticos. La herramienta no intenta saltársela: responde `"blocked": true` y explica cómo configurar uno de los anteriores. |
+
+`--provider` fuerza uno en concreto. Los resultados se guardan en la caché como las páginas.
+
+### Archivos locales
+
+```powershell
+python cli.py scrape "C:\Users\ana\Documents\informe.pdf"
+python cli.py scrape ./exportacion.csv --max-tokens 0
+python cli.py scrape file:///home/ana/notas/pagina-guardada.html
+```
+
+Responde igual que con una URL, con `"method": "local"`, la ruta absoluta en `path` y `final_url`
+como `file://`. Los CSV/TSV se convierten en una tabla Markdown (detecta `,`, `;`, tabulador o `|`)
+y `metadata` trae `rows` y `columns`. Los archivos binarios no admitidos (`.docx`, `.xlsx`,
+imágenes...) devuelven un error: guárdalos antes como PDF o CSV. `map` y `crawl` solo aceptan URLs.
+
 La referencia completa de banderas y campos de la respuesta está en [SKILL.md](SKILL.md) y en
 `python cli.py <modo> --help`. El código de salida es 0 si `success` es `true` y 1 si no.
 
@@ -206,6 +247,9 @@ Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.tx
 | `SCRAPER_REQUIRE_BROWSER=1` | En los tests: fallar (en vez de saltarse) si no hay Chromium |
 | `SCRAPER_ACCEPT_LANGUAGE` | Idioma pedido a los sitios (por defecto `es-MX,es;q=0.9,en;q=0.8`; `--lang` tiene prioridad) |
 | `SCRAPER_ALLOW_PRIVATE=1` | Permitir localhost y redes internas (bloqueadas por defecto contra SSRF) |
+| `SCRAPER_SEARXNG_URL` | Instancia de SearXNG para `search` (puede ser local) |
+| `BRAVE_API_KEY` | Clave de la API de Brave Search para `search` |
+| `SCRAPER_SEARCH_PROVIDER` | Buscador por defecto: `auto`, `searxng`, `brave` o `duckduckgo` |
 
 ## Licencia
 
