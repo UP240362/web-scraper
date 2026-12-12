@@ -1315,6 +1315,7 @@ GMAPS_SEARCH_URL = "https://www.google.com/maps/search/{q}/@{lat:.6f},{lon:.6f},
 GMAPS_LIST_CAP = 100            # Google Maps lista como mucho ~120 por búsqueda: con 100+ se divide la zona
 GMAPS_MIN_TILE_M = 1500         # no se divide por debajo de esto
 GMAPS_SPLIT_MIN = 12            # se divide si la lista se llenó y al menos tantos caen dentro de la zona
+GMAPS_FORCE_SPLIT_M = 15_000    # con zoom lejano Google da listas cortas: zonas mayores se dividen siempre
 MAX_GMAPS_SEARCHES = 400
 GMAPS_CONCURRENCY = 3           # pestañas a la vez
 GMAPS_MAX_SECONDS = 1200        # tope total; al pasarlo se devuelve lo reunido
@@ -3940,9 +3941,12 @@ class Scraper:
                             found.setdefault(p["id"], p)
                         if s <= p["lat"] <= n and w <= p["lon"] <= e:
                             in_cell += 1
-                    big = haversine_m(s, w, s, e) > GMAPS_MIN_TILE_M * 2 or haversine_m(s, w, n, w) > GMAPS_MIN_TILE_M * 2
-                    # Google rellena la lista con lugares de fuera: solo se divide si la zona en sí está llena
-                    if oc["full"] and big and in_cell >= GMAPS_SPLIT_MIN:
+                    width = max(haversine_m(s, w, s, e), haversine_m(s, w, n, w))
+                    big = width > GMAPS_MIN_TILE_M * 2
+                    # Google rellena la lista con lugares de fuera: solo se divide si la zona en sí está llena,
+                    # salvo las zonas muy grandes (un estado), donde con el zoom lejano la lista sale corta
+                    if big and ((oc["full"] and in_cell >= GMAPS_SPLIT_MIN)
+                                or (width > GMAPS_FORCE_SPLIT_M and in_cell > 0)):
                         mlat, mlon = (s + n) / 2, (w + e) / 2
                         nxt += [(q, c) for c in ((s, w, mlat, mlon), (s, mlon, mlat, e), (mlat, w, n, mlon),
                                                  (mlat, mlon, n, e)) if box_touches_polygon(c, polygon)]
