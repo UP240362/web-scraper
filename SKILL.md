@@ -1,6 +1,6 @@
 ---
 name: web-scraper
-description: Convierte páginas web, PDFs y archivos locales (HTML, CSV, JSON, texto) en Markdown limpio, busca en la web, lista las URLs de un sitio y lo rastrea, y encuentra negocios y lugares cerca de una ciudad (OpenStreetMap, DENUE del INEGI para México o Google Places API) con teléfono, web y correos publicados, exportables a CSV. Úsala para buscar fuentes; para leer, resumir o extraer datos de una URL, de un archivo o de varias páginas de un sitio; o para listas de negocios de una zona.
+description: Convierte páginas web, PDFs y archivos locales (HTML, CSV, JSON, texto) en Markdown limpio, busca en la web, lista las URLs de un sitio y lo rastrea, y encuentra negocios y lugares cerca de una ciudad (Google Maps, DENUE del INEGI para México, Google Places API y OpenStreetMap, por separado o todas juntas sin repetidos) con teléfono, web y correos publicados, exportables a CSV. Úsala para buscar fuentes; para leer, resumir o extraer datos de una URL, de un archivo o de varias páginas de un sitio; o para listas de negocios de una zona.
 ---
 
 # Web scraper
@@ -294,7 +294,9 @@ DENUE, `legal_name` (razón social) y `staff` (personal ocupado).
 | `--limit N` | 20 | Máximo de lugares (OSM hasta 200, DENUE hasta 5000, Google hasta 60) |
 | `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados; respeta robots.txt, sin navegador |
 | `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel) o `.jsonl`; responde `saved_to` |
-| `--provider` | auto | `osm`, `denue` o `google` |
+| `--provider` | auto | `osm`, `denue`, `google`, `gmaps` (Google Maps con navegador) o `todas` |
+| `--details` | no | Con `gmaps`/`todas`: abre la ficha de cada lugar de Google Maps para la dirección completa (más lento) |
+| `--max-time S` | 1200 | Con `gmaps`/`todas`: tiempo máximo para Google Maps; al pasarlo devuelve lo reunido con `partial: true` |
 
 La fuente se elige sola (`auto`):
 
@@ -327,8 +329,29 @@ farmacias, hoteles, talleres, dentistas, gimnasios…). Si no reconoce la palabr
 `--tag`. Los servidores públicos de OpenStreetMap a veces tardan o están saturados: si falla,
 espera un minuto, reduce `--radius` y repite.
 
-**No raspes Google Maps directamente** (ni con `scrape --js` ni de otra forma): sus términos lo
-prohíben y robots.txt lo veta. Para datos de Google usa `GOOGLE_PLACES_API_KEY`.
+### Google Maps y todas las fuentes
+
+**Cuando el usuario quiera "todos" los negocios** de un tipo en una ciudad, usa
+`--provider todas --area "Ciudad, Estado" --limit 10000 --out archivo.csv`. Consulta a la vez
+Google Maps, el DENUE (si hay token), Google Places API (si hay clave) y OpenStreetMap, y une los
+resultados sin repetidos: cada lugar trae `sources` (de qué fuentes salió), `ids` y, si los nombres
+difieren, `other_names`. Dos registros se toman como el mismo negocio si comparten teléfono y están
+cerca, o si sus nombres coinciden y están a menos de ~150 m (los nombres genéricos como "Despacho
+Jurídico" solo se unen si están en el mismo punto). Tarda minutos: ponlo en segundo plano si tu
+herramienta lo permite.
+
+`--provider gmaps` lee la web pública de Google Maps con el navegador. Cada búsqueda muestra como
+mucho ~120 lugares, así que si la lista se llena, la zona se divide en cuatro y se repite (hasta
+150 búsquedas; `searches` dice cuántas). De cada ficha saca nombre, categoría, dirección corta,
+teléfono, web, calificación y reseñas; con `--details` abre cada ficha para la dirección completa.
+Ten en cuenta:
+
+- Los términos de Google no permiten leer Maps de forma automatizada; el usuario decidió usarlo.
+  Si Google muestra su verificación de «tráfico inusual», la respuesta trae `blocked: true` y lo
+  reunido hasta ese momento. **No intentes saltarte esa verificación**: díselo al usuario y que
+  espere antes de repetir.
+- Ninguna fuente tiene literalmente todos los negocios: los que no están registrados ni aparecen
+  en Google tampoco saldrán. Dilo si el usuario espera una lista exhaustiva.
 
 Sobre los correos: son los que cada negocio publica en su web, pero muchos de negocios pequeños son
 de una persona (`juan.perez@gmail.com`). Úsalos para contactar al negocio, no para envíos masivos:

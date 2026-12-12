@@ -1283,7 +1283,7 @@ def _strip_tags(text: str | None) -> str:
 # Las fuentes son OpenStreetMap (Nominatim + Overpass, abiertas), la API oficial del DENUE (INEGI,
 # negocios de México) y la API oficial de Google Places.
 
-PLACES_PROVIDERS = ("auto", "osm", "denue", "google")
+PLACES_PROVIDERS = ("auto", "osm", "denue", "google", "gmaps", "todas")
 DENUE_ENDPOINT = "https://www.inegi.org.mx/app/api/denue/v1/consulta/Buscar"
 MAX_DENUE_RADIUS = 5000         # la API del DENUE no busca más lejos
 DENUE_ATTRIBUTION = ("Fuente: INEGI, Directorio Estadístico Nacional de Unidades Económicas (DENUE), "
@@ -1306,6 +1306,16 @@ _DENUE_ALIASES = {
 MAX_PLACES_OSM = 200
 MAX_PLACES_GOOGLE = 60          # la API de Google da como mucho 3 páginas de 20
 MAX_PLACES_DENUE = 5000         # el DENUE no pagina: devuelve todo lo de cada zona
+MAX_PLACES_GMAPS = 5000
+MAX_PLACES_ALL = 10_000
+GMAPS_SEARCH_URL = "https://www.google.com/maps/search/{q}/@{lat:.6f},{lon:.6f},{z}z?hl={hl}"
+GMAPS_LIST_CAP = 100            # Google Maps lista como mucho ~120 por búsqueda: con 100+ se divide la zona
+GMAPS_MIN_TILE_M = 1500         # no se divide por debajo de esto
+GMAPS_SPLIT_MIN = 12            # se divide si la lista se llenó y al menos tantos caen dentro de la zona
+MAX_GMAPS_SEARCHES = 150
+GMAPS_CONCURRENCY = 3           # pestañas a la vez
+GMAPS_MAX_SECONDS = 1200        # tope total; al pasarlo se devuelve lo reunido
+GMAPS_ATTRIBUTION = "Datos de Google Maps (leídos de la web pública de Google Maps)."
 DENUE_TILE_M = 7000             # lado de cada zona; un círculo de 5 km cubre un cuadrado de 7 km
 MAX_DENUE_TILES = 100           # ~4,900 km²: una ciudad grande con su zona conurbada
 DENUE_CONCURRENCY = 4
@@ -1322,7 +1332,7 @@ OVERPASS_TIMEOUT = 60           # segundos que se le dan al servidor para la con
 GOOGLE_PLACES_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
 OSM_ATTRIBUTION = "© Colaboradores de OpenStreetMap, datos bajo licencia ODbL (openstreetmap.org/copyright)"
 # Las políticas de uso de Nominatim y Overpass piden un User-Agent que identifique a la aplicación
-TOOL_USER_AGENT = "web-scraper/0.8 (+https://github.com/UP240362/web-scraper)"
+TOOL_USER_AGENT = "web-scraper/0.9 (+https://github.com/UP240362/web-scraper)"
 GOOGLE_FIELDS = ("id", "displayName", "formattedAddress", "location", "types", "primaryTypeDisplayName",
                  "nationalPhoneNumber", "internationalPhoneNumber", "websiteUri", "rating",
                  "userRatingCount", "regularOpeningHours.weekdayDescriptions", "googleMapsUri",
@@ -1503,6 +1513,167 @@ def denue_tiles(box: tuple[float, float, float, float], side_m: float = DENUE_TI
     cols = max(1, math.ceil(haversine_m(mid, w, mid, e) / side_m))
     hs, hw = (n - s) / rows, (e - w) / cols
     return [(s + hs * (i + 0.5), w + hw * (j + 0.5)) for i in range(rows) for j in range(cols)]
+
+
+_GM_COORDS = re.compile(r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)")
+_GM_PLACE_ID = re.compile(r"!19s([A-Za-z0-9_-]{10,})")
+_GM_FEATURE_ID = re.compile(r"!1s(0x[0-9a-f]+:0x[0-9a-f]+)")
+_GM_RATING = re.compile(r"^(\d[.,]\d)\s*\(([\d.,\s]+)\)$")
+_GM_PHONE = re.compile(r"^\+?\d[\d\s().-]{6,}\d$")
+_GM_STATUS = re.compile(r"^(abierto|cerrado|abre |cierra|open|closed|opens|closes|temporarily|permanently)", re.I)
+_GM_SKIP = {"no hay reseñas", "no reviews", "sin reseñas", "sitio web", "cómo llegar", "website", "directions", "patrocinado", "sponsored", "pedir en línea",
+            "reservar", "order online", "reserve a table", "llamar", "call"}
+
+
+def gmaps_zoom(width_m: float, lat: float, map_px: int = 800) -> int:
+    """Zoom de Google Maps con el que ~width_m metros caben en el mapa (sin el panel lateral)."""
+    mpp = max(width_m, 50) / map_px
+    z = math.log2(156543.03 * math.cos(math.radians(lat)) / mpp)
+    return max(3, min(18, int(z)))
+
+
+def parse_gmaps_card(name: str, text: str, href: str, website: str | None = None,
+                     center: tuple[float, float] | None = None) -> dict | None:
+    """Una ficha de la lista de resultados de Google Maps -> lugar con las claves de siempre."""
+    m = _GM_COORDS.search(href or "")
+    name = " ".join((name or "").split())
+    if not name or not m:
+        return None
+    lat, lon = float(m.group(1)), float(m.group(2))
+    p: dict = {"name": name}
+    cat_line = None
+    for line in (x.strip() for x in (text or "").splitlines()):
+        if not line or line == name or line.lower() in _GM_SKIP or line[0] in "\"“":
+            continue
+        r = _GM_RATING.match(line)
+        if r:
+            p.setdefault("rating", float(r.group(1).replace(",", ".")))
+            p.setdefault("reviews", int(re.sub(r"\D", "", r.group(2)) or 0))
+            continue
+        segs = [s.strip() for s in line.split("·") if s.strip()]
+        phones = [s for s in segs if _GM_PHONE.match(s)]
+        if phones:
+            p.setdefault("phone", phones[0])
+        if segs and _GM_STATUS.match(segs[0]):
+            low = line.lower()
+            if "permanent" in low:
+                p["status"] = "CLOSED_PERMANENTLY"
+            elif "temporal" in low or "temporarily" in low:
+                p["status"] = "CLOSED_TEMPORARILY"
+            continue
+        rest = [s for s in segs if s not in phones]
+        if rest and cat_line is None:
+            cat_line = rest
+    if cat_line:
+        p["category"] = cat_line[0]
+        if len(cat_line) > 1:
+            p["address"] = cat_line[-1]
+    web = _web(website) if website and "google." not in urlparse(website).netloc else None
+    if web:
+        p["website"] = web
+    p.update(lat=lat, lon=lon, maps_url=href.split("?")[0])
+    pid = _GM_PLACE_ID.search(href) or _GM_FEATURE_ID.search(href)
+    p["id"] = "gmaps:" + (pid.group(1) if pid else hashlib.sha1(href.encode()).hexdigest()[:16])
+    if center:
+        p["distance_m"] = round(haversine_m(center[0], center[1], lat, lon))
+    return p
+
+
+_MERGE_STOP = {"de", "del", "la", "las", "los", "el", "y", "e", "en", "sa", "cv", "sc", "rl", "s", "c", "v",
+               "and", "the", "of"}
+
+
+_GENERIC_WORDS = {
+    "abogado", "abogados", "despacho", "despachos", "juridico", "juridica", "juridicos", "bufete", "legal",
+    "legales", "asesoria", "asesores", "consultores", "consultoria", "asociados", "servicios", "lic", "licenciado",
+    "notaria", "tienda", "abarrotes", "miscelanea", "restaurante", "cafe", "cafeteria", "farmacia", "consultorio",
+    "dental", "clinica", "taller", "estetica", "store", "shop", "law", "firm", "group", "grupo", "mx", "mexico",
+    "centro", "oficina", "corporativo", "internacional", "estudio", "especializado", "especializados",
+    "especialistas", "firma", "integral", "integrales", "profesionales", "soluciones", "gestoria", "defensa",
+    "derecho", "familiar", "penal", "civil", "laboral", "fiscal", "mercantil", "agrario", "notarial", "sc",
+    "bufetes", "abogadas", "litigio", "litigantes", "asesor", "consultor"}
+
+
+def _name_tokens(name: str) -> set[str]:
+    s = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    return {w for w in re.findall(r"[a-z0-9]+", s) if len(w) > 1 and w not in _MERGE_STOP}
+
+
+def _phone_key(phone: str | None) -> str:
+    d = re.sub(r"\D", "", phone or "")
+    return d[-10:] if len(d) >= 8 else ""
+
+
+def same_place(a: dict, b: dict) -> bool:
+    """¿Son el mismo negocio? Teléfono igual y cerca, o nombres parecidos muy cerca."""
+    d = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+    pa, pb = _phone_key(a.get("phone")), _phone_key(b.get("phone"))
+    if pa and pa == pb and d < 600:
+        return True
+    na, nb = _name_tokens(a.get("name")), _name_tokens(b.get("name"))
+    if not na or not nb:
+        return False
+    ma, mb = na - _GENERIC_WORDS, nb - _GENERIC_WORDS
+    if not ma or not mb:
+        # nombres genéricos ("Despacho Jurídico"): solo si son iguales y están en el mismo punto
+        return na == nb and d < 25
+    common = len(ma & mb)
+    sim = common / min(len(ma), len(mb))
+    return common > 0 and ((d < 150 and sim >= 0.6) or (d < 400 and sim >= 0.99 and common >= 2))
+
+
+def merge_places(by_source: list[tuple[str, list[dict]]], center: tuple[float, float] | None = None) -> list[dict]:
+    """Une las listas de varias fuentes sin repetidos. La primera fuente manda en el nombre; los
+    datos que falten se completan con las otras. Cada lugar dice de qué fuentes salió."""
+    merged: list[dict] = []
+    grid: dict[tuple[int, int], list[dict]] = {}
+
+    def cell(p):
+        return int(math.floor(p["lat"] / 0.005)), int(math.floor(p["lon"] / 0.005))
+
+    for source, places in by_source:
+        for p in places:
+            if p.get("lat") is None or p.get("lon") is None:
+                continue
+            ci, cj = cell(p)
+            match = None
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    for q in grid.get((ci + di, cj + dj), ()):
+                        if source not in q["sources"] and same_place(q, p):
+                            match = q
+                            break
+                    if match:
+                        break
+                if match:
+                    break
+            if match is None:
+                q = {k: v for k, v in p.items() if k not in ("position",)}
+                q["sources"] = [source]
+                q["ids"] = [p["id"]] if p.get("id") else []
+                merged.append(q)
+                grid.setdefault((ci, cj), []).append(q)
+                continue
+            match["sources"].append(source)
+            if p.get("id"):
+                match["ids"].append(p["id"])
+            for k, v in p.items():
+                if k in ("position", "id", "distance_m", "lat", "lon", "name"):
+                    continue
+                if k == "emails":
+                    match["emails"] = list(dict.fromkeys([*(match.get("emails") or []), *v]))
+                elif v not in (None, "", []) and match.get(k) in (None, "", []):
+                    match[k] = v
+            if p.get("name") and _name_tokens(p["name"]) != _name_tokens(match["name"]):
+                match.setdefault("other_names", [])
+                if p["name"] not in match["other_names"]:
+                    match["other_names"].append(p["name"])
+    for q in merged:
+        if center:
+            q["distance_m"] = round(haversine_m(center[0], center[1], q["lat"], q["lon"]))
+        q["sources"] = list(dict.fromkeys(q["sources"]))
+    merged.sort(key=lambda q: q.get("distance_m", 0))
+    return merged
 
 
 def parse_osm_tag(value: str) -> str:
@@ -3004,7 +3175,8 @@ class Scraper:
     # ---------- Lugares y negocios ----------
     async def places(self, query: str, near: str | None = None, limit: int = 20, provider: str | None = None,
                      radius_m: int | None = None, bbox: str | None = None, tags: list[str] | None = None,
-                     emails: bool = False, use_cache: bool = True, area: str | None = None) -> dict:
+                     emails: bool = False, use_cache: bool = True, area: str | None = None,
+                     details: bool = False, max_time: float | None = None) -> dict:
         """Negocios y lugares por categoría o nombre cerca de un sitio (OpenStreetMap o Google Places
         API). Con emails=True visita la web de cada uno para buscar correos publicados.
         Nunca lanza excepciones."""
@@ -3048,9 +3220,12 @@ class Scraper:
                 return out
             box = tuple(geo["bbox"])
         auto = not (provider or os.environ.get("SCRAPER_PLACES_PROVIDER"))
-        if prov in ("osm", "denue") and not near and not box:
-            src = "OpenStreetMap" if prov == "osm" else "el DENUE"
-            out["error"] = f"Con {src} indica dónde buscar: --near \"Ciudad, Estado\" o --bbox."
+        if prov in ("osm", "denue", "gmaps", "todas") and not near and not box:
+            src = {"osm": "OpenStreetMap", "denue": "el DENUE", "gmaps": "Google Maps"}.get(prov, "todas las fuentes")
+            out["error"] = f"Con {src} indica dónde buscar: --near \"Ciudad, Estado\", --area o --bbox."
+            return out
+        if prov in ("gmaps", "todas") and not query:
+            out["error"] = "Con Google Maps hace falta texto de búsqueda (--tag es solo para OpenStreetMap)."
             return out
         warnings = []
         if tags and prov == "denue" and not query:
@@ -3059,19 +3234,21 @@ class Scraper:
             else:
                 out["error"] = "--tag es solo para OpenStreetMap; con el DENUE escribe qué buscar."
                 return out
-        if tags and prov in ("google", "denue"):
+        if tags and prov in ("google", "denue", "gmaps"):
             warnings.append(f"--tag solo aplica a OpenStreetMap; se ignoró con {prov}.")
         if prov == "google" and not query:
             out["error"] = "Con Google Places hace falta texto de búsqueda (--tag es solo para OpenStreetMap)."
             return out
-        cap = {"google": MAX_PLACES_GOOGLE, "denue": MAX_PLACES_DENUE}.get(prov, MAX_PLACES_OSM)
+        cap = {"google": MAX_PLACES_GOOGLE, "denue": MAX_PLACES_DENUE, "gmaps": MAX_PLACES_GMAPS,
+               "todas": MAX_PLACES_ALL}.get(prov, MAX_PLACES_OSM)
         if int(limit) > cap:
             warnings.append(f"--limit se redujo a {cap}, el máximo con {prov}.")
         limit = max(1, min(int(limit), cap))
         out["provider"] = prov
         lang, region = _primary_lang(self.headers["Accept-Language"])
         endpoints = [os.environ.get("SCRAPER_NOMINATIM_URL", ""), os.environ.get("SCRAPER_OVERPASS_URL", "")]
-        key = "places:" + json.dumps([prov, auto, endpoints, query, near, limit, radius_m, box, tag_filters, lang, region])
+        key = "places:" + json.dumps([prov, auto, endpoints, query, near, limit, radius_m, box, tag_filters, lang, region,
+                                      details if prov in ("gmaps", "todas") else False])
 
         res = self.cache.get(key) if use_cache else None
         if res is not None:
@@ -3080,6 +3257,11 @@ class Scraper:
             try:
                 if prov == "google":
                     res = await self._places_google(query, near, limit, radius_m, box, lang, region, use_cache)
+                elif prov == "gmaps":
+                    res = await self._places_gmaps(query, near, radius_m, box, limit, details, use_cache, max_time)
+                elif prov == "todas":
+                    res = await self._places_all(query, near, radius_m, box, limit, tag_filters, lang, region,
+                                                 details, use_cache, max_time)
                 elif prov == "denue":
                     res = await self._places_denue(query, near, radius_m, box, use_cache)
                     if res.get("outside_mexico") and auto:
@@ -3099,14 +3281,14 @@ class Scraper:
             except ValueError:
                 res = {"error": f"{prov} no devolvió JSON válido; inténtalo de nuevo en un momento."}
             res.setdefault("provider", prov)
-            if not res.get("error") and use_cache:
+            if not res.get("error") and not res.get("partial") and use_cache:
                 self.cache.set(key, res)
         if res.get("error"):
             out["error"] = res["error"]
             return out
 
         places = [{"position": i + 1, **p} for i, p in enumerate(res.get("places", [])[:limit])]
-        for k in ("center", "radius_m", "bbox", "tiles"):
+        for k in ("center", "radius_m", "bbox", "tiles", "searches", "sources", "partial", "blocked"):
             if res.get(k) is not None:
                 out[k] = res[k]
         if res.get("provider"):          # resultado de caché tras un cambio automático de fuente
@@ -3115,6 +3297,12 @@ class Scraper:
             out["attribution"] = OSM_ATTRIBUTION
         elif out["provider"] == "denue":
             out["attribution"] = DENUE_ATTRIBUTION
+        elif out["provider"] == "gmaps":
+            out["attribution"] = GMAPS_ATTRIBUTION
+        elif out["provider"] == "todas":
+            out["attribution"] = " ".join(
+                {"denue": DENUE_ATTRIBUTION + ".", "osm": OSM_ATTRIBUTION, "gmaps": GMAPS_ATTRIBUTION,
+                 "google": ""}.get(s, "") for s in res.get("sources") or []).strip()
         if res.get("warning"):
             warnings.append(res["warning"])
         if not places:
@@ -3331,6 +3519,250 @@ class Scraper:
             return {"error": f"El DENUE respondió algo inesperado: {body[:150]}"}
         data = json.loads(body)
         return data if isinstance(data, list) else []
+
+    async def _places_gmaps(self, query, near, radius_m, box, limit, details, use_cache, max_time=None) -> dict:
+        """Google Maps leído con el navegador, como lo vería una persona. La lista de una búsqueda
+        llega como mucho a ~120 lugares, así que si se llena la zona se divide en cuatro y se repite."""
+        res: dict = {}
+        circle = None
+        if box:
+            area = tuple(box)
+            center = ((area[0] + area[2]) / 2, (area[1] + area[3]) / 2)
+            res["bbox"] = list(box)
+        else:
+            geo = await self.geocode(near, use_cache)
+            if not geo:
+                return {"error": f"No encontré «{near}»; escribe ciudad, estado y país "
+                                 "(p. ej. \"Aguascalientes, México\") o usa --bbox."}
+            center = (geo["lat"], geo["lon"])
+            radius = int(radius_m or DEFAULT_PLACES_RADIUS)
+            circle = (center, radius)
+            area = circle_box(*center, radius)
+            res.update(center={"lat": geo["lat"], "lon": geo["lon"], "name": geo.get("name")}, radius_m=radius)
+        hl = (self.locale or "es").split("-")[0]
+        deadline = time.monotonic() + float(max_time or GMAPS_MAX_SECONDS)
+        found: dict[str, dict] = {}
+        state = {"searches": 0, "blocked": None, "partial": False, "errors": []}
+
+        def inside(p):
+            if circle:
+                return haversine_m(center[0], center[1], p["lat"], p["lon"]) <= circle[1]
+            return area[0] <= p["lat"] <= area[2] and area[1] <= p["lon"] <= area[3]
+
+        browser = await self._get_browser()
+        context = await browser.new_context(
+            user_agent=USER_AGENT, locale=self.locale, viewport={"width": 1366, "height": 900},
+            extra_http_headers={"Accept-Language": self.headers["Accept-Language"]})
+        try:
+            async def _light(route):
+                if route.request.resource_type in ("image", "media", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await context.route("**/*", _light)
+            pages: asyncio.Queue = asyncio.Queue()
+            for _ in range(GMAPS_CONCURRENCY):
+                pages.put_nowait(await context.new_page())
+
+            async def run(cell_box):
+                page = await pages.get()
+                try:
+                    return await self._gmaps_search(page, query, cell_box, hl, center, deadline)
+                finally:
+                    pages.put_nowait(page)
+
+            level = [area]
+            while level:
+                todo = []
+                for b in level:
+                    if state["searches"] >= MAX_GMAPS_SEARCHES or time.monotonic() > deadline:
+                        state["partial"] = True
+                        break
+                    state["searches"] += 1
+                    todo.append(b)
+                outcomes = await asyncio.gather(*(run(b) for b in todo), return_exceptions=True)
+                nxt = []
+                for b, oc in zip(todo, outcomes):
+                    if isinstance(oc, Exception):
+                        state["errors"].append(f"{type(oc).__name__}: {str(oc).splitlines()[0] if str(oc) else ''}")
+                        continue
+                    if oc.get("blocked"):
+                        state["blocked"] = oc["blocked"]
+                        continue
+                    s, w, n, e = b
+                    in_cell = 0
+                    for p in oc["places"]:
+                        if inside(p):
+                            found.setdefault(p["id"], p)
+                        if s <= p["lat"] <= n and w <= p["lon"] <= e:
+                            in_cell += 1
+                    big = haversine_m(s, w, s, e) > GMAPS_MIN_TILE_M * 2 or haversine_m(s, w, n, w) > GMAPS_MIN_TILE_M * 2
+                    # Google rellena la lista con lugares de fuera: solo se divide si la zona en sí está llena
+                    if oc["full"] and big and in_cell >= GMAPS_SPLIT_MIN:
+                        mlat, mlon = (s + n) / 2, (w + e) / 2
+                        nxt += [(s, w, mlat, mlon), (s, mlon, mlat, e), (mlat, w, n, mlon), (mlat, mlon, n, e)]
+                if state["blocked"]:
+                    state["partial"] = True
+                    break
+                level = nxt
+            places = sorted(found.values(), key=lambda p: p.get("distance_m", 0))
+            if details and places and not state["blocked"]:
+                await self._gmaps_details(pages, places[:limit], deadline, state)
+        finally:
+            with contextlib.suppress(Exception):
+                await context.close()
+
+        res["places"] = places
+        res["searches"] = state["searches"]
+        notes = [f"Leí {state['searches']} búsquedas de Google Maps (la lista de cada una llega a ~120; "
+                 "las zonas llenas se dividieron en partes)."]
+        if state["blocked"]:
+            res["blocked"] = True
+            if not places:
+                return {"error": state["blocked"], "blocked": True}
+            notes.append(state["blocked"] + " Se devuelve lo reunido hasta ese momento.")
+        if state["partial"]:
+            res["partial"] = True
+            if not state["blocked"]:
+                notes.append("Se alcanzó el tope de búsquedas o de tiempo: puede haber más lugares; "
+                             "usa una zona más chica o más --max-time.")
+        if state["errors"] and not places:
+            return {"error": "Google Maps no respondió: " + "; ".join(state["errors"][:3])}
+        if state["errors"]:
+            notes.append(f"{len(state['errors'])} búsquedas fallaron.")
+        res["warning"] = " ".join(notes)
+        return res
+
+    async def _gmaps_search(self, page, query, box, hl, center, deadline) -> dict:
+        """Una búsqueda en Google Maps centrada en el rectángulo: {places, full} o {blocked}."""
+        s, w, n, e = box
+        lat, lon = (s + n) / 2, (w + e) / 2
+        width = max(haversine_m(lat, w, lat, e), haversine_m(s, lon, n, lon) * 1.5)
+        url = GMAPS_SEARCH_URL.format(q=quote(query), lat=lat, lon=lon, z=gmaps_zoom(width, lat), hl=hl)
+        timeout = max(self.timeout, 30) * 1000
+        await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        if "consent.google." in page.url:
+            # Aviso de cookies (Europa): se eligen las opciones que menos datos comparten
+            for label in ("Rechazar todo", "Reject all"):
+                btn = page.get_by_role("button", name=label)
+                if await btn.count():
+                    await btn.first.click()
+                    await page.wait_for_load_state("domcontentloaded")
+                    break
+        if "/sorry/" in page.url or await page.locator("form#captcha-form, #recaptcha").count():
+            return {"blocked": "Google mostró su verificación anti-bots («tráfico inusual»); espera un rato "
+                               "(a veces horas) antes de volver a usar Google Maps."}
+        feed = page.locator('div[role="feed"]')
+        try:
+            await feed.wait_for(timeout=15000)
+        except Exception:  # noqa: BLE001
+            # Un solo resultado abre la ficha directamente; o no hubo resultados
+            if await page.locator("h1").count() and _GM_COORDS.search(page.url):
+                name = (await page.locator("h1").first.inner_text()).strip()
+                p = parse_gmaps_card(name, "", page.url, None, center)
+                return {"places": [p] if p else [], "full": False}
+            return {"places": [], "full": False}
+        last, still, end = -1, 0, False
+        while time.monotonic() < deadline:
+            n_cards = await page.locator('div[role="feed"] a[href*="/maps/place/"]').count()
+            end = bool(await page.get_by_text(re.compile(r"final de la lista|end of the list", re.I)).count())
+            if end or n_cards >= 125:
+                break
+            still = still + 1 if n_cards == last else 0
+            if still >= 3:
+                break
+            last = n_cards
+            await feed.evaluate("el => el.scrollBy(0, el.scrollHeight)")
+            await page.wait_for_timeout(1000)
+        rows = await page.evaluate("""() => Array.from(
+            document.querySelectorAll('div[role="feed"] a[href*="/maps/place/"]')).map(a => {
+              const c = a.parentElement;
+              const w = c && c.querySelector('a[data-value="Sitio web"], a[data-value="Website"], ' +
+                                             'a[aria-label^="Sitio web"], a[aria-label^="Visit"]');
+              return [a.getAttribute('aria-label') || '', c ? c.innerText : '', a.href, w ? w.href : null];
+            })""")
+        places = [p for p in (parse_gmaps_card(*r, center=center) for r in rows) if p]
+        # Google pone "final de la lista" también cuando corta en ~120: lo que cuenta es el tamaño
+        return {"places": places, "full": len(rows) >= GMAPS_LIST_CAP}
+
+    async def _gmaps_details(self, pages, places, deadline, state) -> None:
+        """Abre la ficha de cada lugar para la dirección completa, el teléfono y la web."""
+        async def one(p):
+            if time.monotonic() > deadline or state["blocked"]:
+                state["partial"] = True
+                return
+            page = await pages.get()
+            try:
+                await page.goto(p["maps_url"], wait_until="domcontentloaded", timeout=max(self.timeout, 30) * 1000)
+                if "/sorry/" in page.url:
+                    state["blocked"] = "Google mostró su verificación anti-bots al abrir las fichas."
+                    return
+                await page.locator("h1").first.wait_for(timeout=12000)
+                info = await page.evaluate("""() => {
+                  const a = (s, at) => { const e = document.querySelector(s); return e ? e.getAttribute(at) : null };
+                  return { addr: a('button[data-item-id="address"]', 'aria-label'),
+                           phone: a('button[data-item-id^="phone:tel:"]', 'data-item-id'),
+                           web: a('a[data-item-id="authority"]', 'href'),
+                           plus: a('button[data-item-id="oloc"]', 'aria-label') } }""")
+                if info.get("addr"):
+                    p["address"] = info["addr"].split(":", 1)[-1].strip()
+                if info.get("phone"):
+                    p["phone"] = info["phone"].split("tel:", 1)[-1]
+                if info.get("web") and (web := _web(info["web"])):
+                    p["website"] = web
+                if info.get("plus"):
+                    p["plus_code"] = info["plus"].split(":", 1)[-1].strip()
+            except Exception:  # noqa: BLE001 - una ficha que falla no tumba el resto
+                pass
+            finally:
+                pages.put_nowait(page)
+        await asyncio.gather(*(one(p) for p in places))
+
+    async def _places_all(self, query, near, radius_m, box, limit, tag_filters, lang, region, details,
+                          use_cache, max_time=None) -> dict:
+        """Todas las fuentes a la vez (Google Maps, DENUE si hay token, Google Places API si hay
+        clave y OpenStreetMap), unidas sin repetidos."""
+        jobs = {"gmaps": self._places_gmaps(query, near, radius_m, box, limit, details, use_cache, max_time)}
+        if os.environ.get("INEGI_DENUE_TOKEN", "").strip():
+            jobs["denue"] = self._places_denue(query, near, radius_m, box, use_cache)
+        if os.environ.get("GOOGLE_PLACES_API_KEY", "").strip():
+            jobs["google"] = self._places_google(query, near, MAX_PLACES_GOOGLE, radius_m, box, lang, region, use_cache)
+        jobs["osm"] = self._places_osm(query, near, MAX_PLACES_OSM, radius_m, box, tag_filters, lang, use_cache)
+        outcomes = await asyncio.gather(*jobs.values(), return_exceptions=True)
+        names = {"gmaps": "Google Maps", "denue": "DENUE", "google": "Google Places API", "osm": "OpenStreetMap"}
+        lists, notes, used, res = [], [], [], {}
+        for src, oc in zip(jobs, outcomes):
+            if isinstance(oc, Exception):
+                notes.append(f"{names[src]} falló ({type(oc).__name__}).")
+                continue
+            if oc.get("outside_mexico"):
+                continue
+            if oc.get("error"):
+                notes.append(f"{names[src]}: {oc['error']}")
+                continue
+            for k in ("center", "radius_m", "bbox"):
+                if oc.get(k) is not None:
+                    res.setdefault(k, oc[k])
+            if oc.get("partial"):
+                res["partial"] = True
+            if oc.get("blocked"):
+                res["blocked"] = True
+            if src == "gmaps" and oc.get("searches"):
+                res["searches"] = oc["searches"]
+            lists.append((src, oc.get("places", [])))
+            used.append(src)
+            notes.append(f"{names[src]}: {len(oc.get('places', []))}.")
+        if not lists:
+            return {"error": "Ninguna fuente respondió. " + " ".join(notes)}
+        c = res.get("center")
+        center = (c["lat"], c["lon"]) if c else (
+            ((res["bbox"][0] + res["bbox"][2]) / 2, (res["bbox"][1] + res["bbox"][3]) / 2) if res.get("bbox") else None)
+        order = {"gmaps": 0, "google": 1, "denue": 2, "osm": 3}
+        res["places"] = merge_places(sorted(lists, key=lambda x: order[x[0]]), center)
+        res["sources"] = used
+        res["warning"] = ("Resultados por fuente antes de quitar repetidos: " + " ".join(notes) +
+                          f" Total sin repetidos: {len(res['places'])}.")
+        return res
 
     async def _places_google(self, query, near, limit, radius_m, box, lang, region, use_cache) -> dict:
         api_key = os.environ.get("GOOGLE_PLACES_API_KEY", "").strip()

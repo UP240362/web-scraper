@@ -221,6 +221,7 @@ python cli.py places abogados --area "Aguascalientes, México" --limit 5000 --ou
 | Fuente | Cómo activarla | Notas |
 |---|---|---|
 | [OpenStreetMap](https://www.openstreetmap.org/) | (por defecto) | Gratis y sin clave: [Nominatim](https://nominatim.org/) ubica `--near` y [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) busca los lugares (si una instancia está saturada prueba la siguiente). Datos bajo licencia [ODbL](https://www.openstreetmap.org/copyright): cita la fuente al compartirlos. Tiene menos teléfonos y webs que Google. |
+| Google Maps (web) | `--provider gmaps` | Sin clave. Lee la web pública con el navegador; ver el aviso de abajo. |
 | [DENUE del INEGI](https://www.inegi.org.mx/servicios/api_denue.html) | `INEGI_DENUE_TOKEN=...` | Solo México. Registro oficial de negocios: nombre, razón social, actividad, dirección, teléfono, correo, web y tamaño. Gratis: el token se pide en la página de la API con un correo. La API busca 5 km alrededor de un punto; las zonas mayores (`--radius`, `--bbox`, `--area`) se dividen solas en partes de 5 km, hasta 100. Cita la fuente según los términos de libre uso del INEGI. |
 | [Google Places API (New)](https://developers.google.com/maps/documentation/places/web-service/text-search) | `GOOGLE_PLACES_API_KEY=...` | API oficial: añade calificación, número de reseñas y estado del negocio. Requiere un proyecto de Google Cloud con facturación; tiene una cuota gratuita mensual, revisa los precios. Hasta 60 resultados por búsqueda. |
 
@@ -228,9 +229,18 @@ python cli.py places abogados --area "Aguascalientes, México" --limit 5000 --ou
 del mismo sitio, con las mismas reglas que el resto de la herramienta: respeta `robots.txt`, no
 entra a redes internas y no usa navegador.
 
-**Por qué no raspa Google Maps**: los términos de Google lo prohíben, `robots.txt` de google.com
-veta los endpoints que usan esos scrapers y para volúmenes grandes dependen de rotar proxies para
-evitar bloqueos. Este proyecto usa solo fuentes que lo permiten.
+**Google Maps y todas las fuentes**: `--provider gmaps` lee la web pública de Google Maps con el
+navegador (sin proxies ni trucos contra la detección), dividiendo la zona cuando la lista de
+resultados se llena. `--provider todas` junta Google Maps, el DENUE, Google Places API (si hay
+clave) y OpenStreetMap sin repetidos:
+
+```bash
+python cli.py places abogados --area "Aguascalientes, México" --provider todas --limit 10000 --out abogados.csv
+```
+
+Aviso: los términos de servicio de Google no permiten la extracción automatizada de Google Maps.
+Úsalo bajo tu responsabilidad y con moderación; si Google detecta tráfico inusual mostrará una
+verificación y la herramienta se detiene (`blocked: true`) en lugar de intentar saltarla.
 
 **Correos y datos personales**: muchos correos de negocios pequeños son de una persona. Úsalos
 para contactar al negocio, no para envíos masivos: en México la LFPDPPP protege los datos

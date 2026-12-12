@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from scraper import (DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, MAX_PLACES_DENUE, MAX_PLACES_OSM, MAX_PLACES_RADIUS,  # noqa: E402
+from scraper import (DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, MAX_PLACES_ALL, MAX_PLACES_DENUE, MAX_PLACES_OSM, MAX_PLACES_RADIUS,  # noqa: E402
                      MAX_SEARCH_RESULTS, MAX_SEARCH_SCRAPE, PLACES_PROVIDERS, SEARCH_PROVIDERS, Scraper,
                      accept_language, local_path, paginate, parse_actions, parse_bbox, parse_osm_tag,
                      parse_since, write_places_file)
@@ -238,10 +238,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Rectángulo minLat,minLon,maxLat,maxLon en lugar de --near/--radius")
     pl.add_argument("--tag", action="append", default=[], type=_checked(parse_osm_tag),
                     help="Etiqueta de OpenStreetMap, p. ej. shop=car_repair (repetible)")
-    pl.add_argument("--limit", type=_bounded(1, MAX_PLACES_DENUE), default=20,
-                    help=f"Máximo de lugares (20; OSM hasta {MAX_PLACES_OSM}, DENUE hasta {MAX_PLACES_DENUE}, Google hasta 60)")
+    pl.add_argument("--limit", type=_bounded(1, MAX_PLACES_ALL), default=20,
+                    help=f"Máximo de lugares (20; OSM hasta {MAX_PLACES_OSM}, DENUE y gmaps hasta {MAX_PLACES_DENUE}, todas hasta {MAX_PLACES_ALL}, Google API hasta 60)")
     pl.add_argument("--provider", choices=PLACES_PROVIDERS, default=None,
-                    help="Fuente (auto = Google si hay GOOGLE_PLACES_API_KEY, DENUE si hay INEGI_DENUE_TOKEN, si no OpenStreetMap)")
+                    help="Fuente: auto (Google Places API si hay clave, DENUE si hay token, si no OpenStreetMap), "
+                         "gmaps (Google Maps con navegador) o todas (todas juntas sin repetidos)")
+    pl.add_argument("--details", action="store_true",
+                    help="Con gmaps/todas: abre la ficha de cada lugar para la dirección completa (más lento)")
+    pl.add_argument("--max-time", type=float, default=None,
+                    help="Con gmaps/todas: segundos máximos para Google Maps (1200 por defecto)")
     pl.add_argument("--emails", action="store_true",
                     help="Visita la web de cada negocio (y hasta 3 páginas de contacto) para buscar correos publicados")
     pl.add_argument("--out", type=_out_file, default=None, help="Guarda los lugares en un archivo .csv o .jsonl")
@@ -296,7 +301,7 @@ async def run(args) -> dict:
             res = await s.places(
                 " ".join(args.query), near=args.near, limit=args.limit, provider=args.provider,
                 radius_m=args.radius, bbox=args.bbox, tags=args.tag, emails=args.emails,
-                use_cache=not args.no_cache, area=args.area,
+                use_cache=not args.no_cache, area=args.area, details=args.details, max_time=args.max_time,
             )
             if res.get("success") and args.out:
                 try:

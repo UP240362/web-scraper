@@ -270,7 +270,7 @@ def test_cli_places_args():
     assert a.query == ["cafeterías", "del", "centro"] and a.radius == 1500 and a.tag == ["amenity=cafe"]
     assert cli.build_parser().parse_args(["places", "x", "--radius", "800"]).radius == 800
     for bad in (["--radius", "99km"], ["--radius", "lejos"], ["--bbox", "1,2"], ["--tag", 'a"b'],
-                ["--out", "x.xlsx"], ["--limit", "6000"]):
+                ["--out", "x.xlsx"], ["--limit", "20000"]):
         with pytest.raises(cli.ArgumentError):
             cli.build_parser().parse_args(["places", "x", *bad])
 
@@ -441,3 +441,55 @@ async def test_places_area_uses_city_box(monkeypatch):
     assert "--area" in mixed["error"]
     a = cli.build_parser().parse_args(["places", "bufetes", "--area", "Ags", "--limit", "5000"])
     assert a.area == "Ags" and a.limit == 5000
+
+
+# ---------------------------------------------------------------- Google Maps y todas las fuentes
+
+GM_HREF = ("https://www.google.com/maps/place/GLOBAL/data=!4m7!3m6!1s0x8429ef036b397657:0x248e0cd42517353a"
+           "!8m2!3d21.8826194!4d-102.2808855!16s%2Fg%2F11qss62ncs!19sChIJV3Y5awPvKYQROjUXJdQMjiQ?authuser=0&hl=es")
+
+
+def test_parse_gmaps_card():
+    text = ("GLOBAL CONSULTORES (ABOGADOS)\nGLOBAL CONSULTORES (ABOGADOS)\n5,0(1.168)\n"
+            "Abogado · Av. Alameda 231-Interior 301\nCerrado · Abre a las 9 a.m. del lun · 449 413 6546\n\n"
+            "Sitio web\n\nCómo llegar\n\"Muy amables\"")
+    p = scraper.parse_gmaps_card("GLOBAL CONSULTORES (ABOGADOS)", text, GM_HREF,
+                                 "https://www.instagram.com/d.gabogados/", center=(21.88, -102.29))
+    assert p["name"] == "GLOBAL CONSULTORES (ABOGADOS)" and p["rating"] == 5.0 and p["reviews"] == 1168
+    assert p["category"] == "Abogado" and p["address"] == "Av. Alameda 231-Interior 301"
+    assert p["phone"] == "449 413 6546" and p["website"] == "https://www.instagram.com/d.gabogados/"
+    assert p["id"] == "gmaps:ChIJV3Y5awPvKYQROjUXJdQMjiQ" and "?" not in p["maps_url"]
+    assert (p["lat"], p["lon"]) == (21.8826194, -102.2808855) and 0 < p["distance_m"] < 2000
+    q = scraper.parse_gmaps_card("X", "X\nNo hay reseñas\nAbogado\nCerrado permanentemente", GM_HREF)
+    assert q["category"] == "Abogado" and q["status"] == "CLOSED_PERMANENTLY" and "rating" not in q
+    assert scraper.parse_gmaps_card("X", "", "https://www.google.com/maps/place/x") is None
+    assert scraper.gmaps_zoom(2000, 21.88) > scraper.gmaps_zoom(30000, 21.88)
+
+
+def test_merge_places_dedupes_across_sources():
+    gm = [{"name": "Ramírez & Ramírez Abogados", "lat": 21.8812, "lon": -102.2965, "phone": "449 915 5427",
+           "rating": 4.8, "id": "gmaps:a"},
+          {"name": "Despacho Jurídico", "lat": 21.8900, "lon": -102.2800, "id": "gmaps:b"}]
+    de = [{"name": "RAMIREZ & RAMIREZ ABOGADOS", "lat": 21.8813, "lon": -102.2966, "legal_name": "RYR SC",
+           "emails": ["a@ryr.mx"], "id": "denue:1"},
+          {"name": "DESPACHO JURIDICO", "lat": 21.8700, "lon": -102.3000, "id": "denue:2"},   # genérico y lejos
+          {"name": "OTRO NOMBRE", "lat": 21.8901, "lon": -102.2801, "phone": "+52 449 000 1111", "id": "denue:3"}]
+    osm = [{"name": "Lic. Pérez", "lat": 21.8901, "lon": -102.2801, "phone": "4490001111", "id": "osm:9"}]
+    out = scraper.merge_places([("gmaps", gm), ("denue", de), ("osm", osm)], center=(21.88, -102.29))
+    rr = next(p for p in out if p["name"] == "Ramírez & Ramírez Abogados")
+    assert rr["sources"] == ["gmaps", "denue"] and rr["legal_name"] == "RYR SC" and rr["emails"] == ["a@ryr.mx"]
+    assert rr["phone"] == "449 915 5427" and rr["ids"] == ["gmaps:a", "denue:1"]
+    other = next(p for p in out if p["ids"] == ["denue:3", "osm:9"])        # mismo teléfono y a metros
+    assert other["sources"] == ["denue", "osm"]
+    assert len(out) == 4 and out == sorted(out, key=lambda p: p["distance_m"])
+    assert not scraper.same_place({"name": "Despacho Jurídico", "lat": 21.88, "lon": -102.29},
+                                  {"name": "Despacho Jurídico", "lat": 21.881, "lon": -102.29})   # ~110 m
+
+
+async def test_places_gmaps_needs_text_and_place():
+    async with Scraper(cache_ttl=0) as s:
+        assert "texto de búsqueda" in (await s.places("", tags=["amenity=cafe"], near="Ags", provider="gmaps"))["error"]
+        assert "dónde buscar" in (await s.places("abogados", provider="todas"))["error"]
+    a = cli.build_parser().parse_args(["places", "abogados", "--near", "Ags", "--provider", "todas",
+                                       "--details", "--max-time", "300"])
+    assert a.provider == "todas" and a.details and a.max_time == 300
