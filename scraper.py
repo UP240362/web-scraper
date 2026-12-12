@@ -3239,7 +3239,7 @@ class Scraper:
                         inner = None
                     if isinstance(inner, str):
                         body = inner.strip()
-                if not body or body in ("[]", "null"):
+                if not body or body in ("[]", "null") or body.lower().startswith("no hay resultados"):
                     continue
                 if not body.startswith(("[", "{")):
                     if "captcha" in body.lower() or "bot" in body.lower():

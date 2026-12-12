@@ -385,3 +385,17 @@ async def test_places_denue_accepts_double_encoded_json(monkeypatch):
     async with Scraper(cache_ttl=0) as s:
         res = await s.places("bufetes", near="Aguascalientes")
     assert res["success"] and res["results_total"] == 2
+
+
+@respx.mock
+async def test_places_denue_no_results_text_is_empty_not_error(monkeypatch):
+    """Sin coincidencias, la API responde el texto «No hay resultados.»: no es un error y se sigue
+    con la siguiente condición."""
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    respx.get(url__startswith=DENUE_URL).mock(side_effect=[
+        httpx.Response(200, text="No hay resultados.", headers={"content-type": "text/plain"}),
+        httpx.Response(200, json=DENUE_ROWS)])
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("abogados", near="Aguascalientes")
+    assert res["success"] and res["results_total"] == 2
