@@ -10,6 +10,8 @@ Modos:
   - map:    lista URLs de un sitio (robots.txt, sitemap.xml, enlaces de la portada).
   - crawl:  recorrido BFS con profundidad, límite, filtros, concurrencia y tiempo máximo.
   - search: búsqueda web (SearXNG, Brave Search API o DuckDuckGo) y lectura opcional de resultados.
+  - places: negocios y lugares cerca de un sitio (OpenStreetMap o Google Places API), con
+            correos publicados en su web (opcional) y exportación a CSV/JSONL.
 
 scrape también lee archivos locales: PDF, HTML, CSV/TSV, JSON, Markdown, texto y XML.
 
@@ -1272,6 +1274,350 @@ def parse_searxng(data: dict) -> list[dict]:
 def _strip_tags(text: str | None) -> str:
     """Brave marca las coincidencias con <strong>; se quitan las etiquetas y entidades."""
     return html_lib.unescape(re.sub(r"<[^>]+>", "", text or ""))
+
+
+# --------------------------------------------------------------------------- #
+# Lugares y negocios (OpenStreetMap o Google Places API)
+# --------------------------------------------------------------------------- #
+# No se raspa Google Maps: sus términos lo prohíben y robots.txt de google.com veta /search.
+# Las fuentes son OpenStreetMap (Nominatim + Overpass, abiertas) y la API oficial de Google Places.
+
+PLACES_PROVIDERS = ("auto", "osm", "google")
+MAX_PLACES_OSM = 200
+MAX_PLACES_GOOGLE = 60          # la API de Google da como mucho 3 páginas de 20
+DEFAULT_PLACES_RADIUS = 5000    # metros alrededor de --near
+MAX_PLACES_RADIUS = 50_000
+MAX_EMAIL_PAGES = 4             # web del negocio + hasta 3 páginas de contacto del mismo sitio
+MAX_EMAILS_PER_PLACE = 10
+NOMINATIM_ENDPOINT = "https://nominatim.openstreetmap.org/search"
+# Instancias públicas de Overpass (wiki de OSM); si la primera está saturada se prueba la siguiente
+OVERPASS_ENDPOINTS = ("https://overpass-api.de/api/interpreter",
+                      "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+                      "https://overpass.private.coffee/api/interpreter")
+OVERPASS_TIMEOUT = 60           # segundos que se le dan al servidor para la consulta
+GOOGLE_PLACES_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
+OSM_ATTRIBUTION = "© Colaboradores de OpenStreetMap, datos bajo licencia ODbL (openstreetmap.org/copyright)"
+# Las políticas de uso de Nominatim y Overpass piden un User-Agent que identifique a la aplicación
+TOOL_USER_AGENT = "web-scraper/0.6 (+https://github.com/UP240362/web-scraper)"
+GOOGLE_FIELDS = ("id", "displayName", "formattedAddress", "location", "types", "primaryTypeDisplayName",
+                 "nationalPhoneNumber", "internationalPhoneNumber", "websiteUri", "rating",
+                 "userRatingCount", "regularOpeningHours.weekdayDescriptions", "googleMapsUri",
+                 "businessStatus")
+PLACES_CSV_COLUMNS = ("position", "name", "category", "address", "phone", "website", "emails",
+                      "opening_hours", "rating", "reviews", "lat", "lon", "distance_m", "maps_url",
+                      "status", "id")
+_POI_KEYS = ("amenity", "shop", "tourism", "office", "leisure", "healthcare", "craft", "club")
+
+
+def _cat(*filters: str) -> tuple[str, ...]:
+    return filters
+
+
+# Palabra (minúsculas, sin acentos, en singular) -> filtros de Overpass. Lo que no esté aquí se busca
+# por nombre del negocio; --tag clave=valor permite cualquier etiqueta de OSM.
+_OSM_CATEGORY_GROUPS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("cafe", "cafeteria", "coffee", "coffee shop"), _cat('["amenity"="cafe"]')),
+    (("restaurante", "restaurant", "comida", "fonda"), _cat('["amenity"="restaurant"]')),
+    (("comida rapida", "fast food", "hamburguesa", "hamburgueseria"), _cat('["amenity"="fast_food"]')),
+    (("taqueria", "taco"), _cat('["amenity"~"^(restaurant|fast_food)$"]["cuisine"~"taco|mexican",i]')),
+    (("pizzeria", "pizza"), _cat('["amenity"~"^(restaurant|fast_food)$"]["cuisine"~"pizza",i]')),
+    (("bar", "cantina", "pub"), _cat('["amenity"~"^(bar|pub)$"]')),
+    (("heladeria", "nieve", "ice cream"), _cat('["amenity"="ice_cream"]')),
+    (("panaderia", "pasteleria", "bakery"), _cat('["shop"~"^(bakery|pastry)$"]')),
+    (("farmacia", "pharmacy", "drugstore"), _cat('["amenity"="pharmacy"]', '["shop"="chemist"]')),
+    (("hospital",), _cat('["amenity"="hospital"]')),
+    (("clinica", "clinic"), _cat('["amenity"="clinic"]', '["healthcare"="clinic"]')),
+    (("dentista", "dentist", "odontologo"), _cat('["amenity"="dentist"]', '["healthcare"="dentist"]')),
+    (("doctor", "medico", "consultorio"), _cat('["amenity"="doctors"]', '["healthcare"="doctor"]')),
+    (("veterinaria", "veterinario", "veterinary", "vet"), _cat('["amenity"="veterinary"]')),
+    (("banco", "bank"), _cat('["amenity"="bank"]')),
+    (("cajero", "atm"), _cat('["amenity"="atm"]')),
+    (("escuela", "colegio", "primaria", "secundaria", "school"), _cat('["amenity"="school"]')),
+    (("universidad", "university"), _cat('["amenity"="university"]')),
+    (("kinder", "guarderia", "kindergarten"), _cat('["amenity"~"^(kindergarten|childcare)$"]')),
+    (("gasolinera", "gas station", "fuel"), _cat('["amenity"="fuel"]')),
+    (("supermercado", "supermarket"), _cat('["shop"="supermarket"]')),
+    (("tienda", "abarrote", "miscelanea", "convenience"), _cat('["shop"="convenience"]')),
+    (("hotel",), _cat('["tourism"="hotel"]')),
+    (("hostal", "hostel"), _cat('["tourism"="hostel"]')),
+    (("motel",), _cat('["tourism"="motel"]')),
+    (("gimnasio", "gym"), _cat('["leisure"="fitness_centre"]')),
+    (("estacionamiento", "parking"), _cat('["amenity"="parking"]')),
+    (("taller", "mecanico", "car repair"), _cat('["shop"="car_repair"]')),
+    (("estetica", "peluqueria", "barberia", "salon de belleza", "hairdresser"),
+     _cat('["shop"~"^(hairdresser|beauty)$"]')),
+    (("ferreteria", "hardware"), _cat('["shop"~"^(hardware|doityourself)$"]')),
+    (("libreria", "bookstore"), _cat('["shop"="books"]')),
+    (("papeleria", "stationery"), _cat('["shop"="stationery"]')),
+    (("lavanderia", "laundry"), _cat('["shop"~"^(laundry|dry_cleaning)$"]')),
+    (("museo", "museum"), _cat('["tourism"="museum"]')),
+    (("parque", "park"), _cat('["leisure"="park"]')),
+    (("iglesia", "templo", "church"), _cat('["amenity"="place_of_worship"]')),
+    (("cine", "cinema"), _cat('["amenity"="cinema"]')),
+    (("biblioteca", "library"), _cat('["amenity"="library"]')),
+    (("abogado", "despacho juridico", "lawyer"), _cat('["office"="lawyer"]')),
+    (("notaria", "notario", "notary"), _cat('["office"="notary"]')),
+    (("contador", "contadore", "despacho contable", "accountant"), _cat('["office"="accountant"]')),
+    (("inmobiliaria", "real estate"), _cat('["office"="estate_agent"]')),
+    (("policia", "police"), _cat('["amenity"="police"]')),
+    (("correo", "post office"), _cat('["amenity"="post_office"]')),
+    (("mercado", "marketplace"), _cat('["amenity"="marketplace"]')),
+    (("florera", "floreria", "florist"), _cat('["shop"="florist"]')),
+    (("optica", "optician"), _cat('["shop"="optician"]')),
+    (("zapateria", "shoes"), _cat('["shop"="shoes"]')),
+    (("ropa", "boutique", "clothes"), _cat('["shop"~"^(clothes|boutique)$"]')),
+]
+OSM_CATEGORIES: dict[str, tuple[str, ...]] = {
+    word: filters for words, filters in _OSM_CATEGORY_GROUPS for word in words}
+_OSM_TAG = re.compile(r'^([A-Za-z0-9_:.-]{1,64})(?:=([^"\\\n]{1,128}))?$')
+_ACCENTS = {"a": "aáà", "e": "eéè", "i": "iíì", "o": "oóò", "u": "uúü", "n": "nñ"}
+
+
+def places_provider(requested: str | None = None, env: dict | None = None) -> str:
+    """Fuente de lugares: la pedida, SCRAPER_PLACES_PROVIDER o, en modo auto, Google si hay
+    GOOGLE_PLACES_API_KEY y si no OpenStreetMap."""
+    env = os.environ if env is None else env
+    choice = (requested or env.get("SCRAPER_PLACES_PROVIDER") or "auto").strip().lower()
+    if choice not in PLACES_PROVIDERS:
+        raise ValueError(f"Fuente desconocida: {choice!r}. Usa una de: {', '.join(PLACES_PROVIDERS)}.")
+    if choice != "auto":
+        return choice
+    return "google" if env.get("GOOGLE_PLACES_API_KEY", "").strip() else "osm"
+
+
+def parse_bbox(value: str) -> tuple[float, float, float, float]:
+    """"minLat,minLon,maxLat,maxLon" -> (sur, oeste, norte, este)."""
+    try:
+        s, w, n, e = (float(x) for x in value.replace(" ", "").split(","))
+    except ValueError:
+        raise ValueError("--bbox debe ser minLat,minLon,maxLat,maxLon (cuatro números)") from None
+    if not (-90 <= s < n <= 90 and -180 <= w < e <= 180):
+        raise ValueError("--bbox fuera de rango: minLat < maxLat (entre -90 y 90) y "
+                         "minLon < maxLon (entre -180 y 180)")
+    return s, w, n, e
+
+
+def parse_osm_tag(value: str) -> str:
+    """"amenity=cafe" -> '["amenity"="cafe"]'; "craft" -> '["craft"]' (cualquier valor)."""
+    m = _OSM_TAG.match(value.strip())
+    if not m:
+        raise ValueError(f"Etiqueta de OSM no válida: {value!r}. Usa clave=valor, p. ej. amenity=cafe.")
+    key, val = m.group(1), m.group(2)
+    return f'["{key}"="{val.strip()}"]' if val is not None else f'["{key}"]'
+
+
+def _singular(word: str) -> str:
+    if len(word) > 4 and word.endswith("es") and word[-3] in "lrndzj":
+        return word[:-2]                      # hoteles -> hotel, bares -> bar
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]                      # farmacias -> farmacia
+    return word
+
+
+def _category_for(phrase: str) -> tuple[str, ...]:
+    for cand in (phrase, _singular(phrase), " ".join(_singular(w) for w in phrase.split())):
+        if cand in OSM_CATEGORIES:
+            return OSM_CATEGORIES[cand]
+    return ()
+
+
+def _accent_regex(word: str) -> str:
+    """Regex que acepta la palabra con o sin acentos (Overpass no ignora acentos)."""
+    return "".join(f"[{_ACCENTS[c]}]" if c in _ACCENTS else c for c in word)
+
+
+def osm_filters(query: str) -> tuple[list[str], str | None]:
+    """(filtros de categoría, regex para el nombre del negocio) a partir de la búsqueda."""
+    words = re.findall(r"[a-z0-9]+", _fold(query or ""))
+    if not words:
+        return [], None
+    filters: dict[str, None] = {}
+    phrase = " ".join(words)
+    found = _category_for(phrase)
+    if not found:
+        for w in words:
+            for f in _category_for(w):
+                filters[f] = None
+    for f in found:
+        filters[f] = None
+    if filters:          # con categoría, buscar también por nombre metería ruido ("bar" -> "Barbería")
+        return list(filters), None
+    # Sin categoría conocida: por nombre, desde el inicio de una palabra ("oxxo", "starbucks")
+    name_re = "(^|[ '-])" + " ".join(_accent_regex(_singular(w)) for w in words)
+    return [], name_re
+
+
+def build_overpass_query(filters: list[str], name_re: str | None, area: str, max_out: int) -> str:
+    stmts = [f"  nwr{f}{area};" for f in filters]
+    if name_re:
+        stmts.append(f'  nwr["name"~"{name_re}",i]{area};')
+    body = "\n".join(stmts)
+    return f"[out:json][timeout:{OVERPASS_TIMEOUT}];\n(\n{body}\n);\nout tags center {max_out};"
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
+    r = 6_371_000
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return round(2 * r * math.asin(math.sqrt(a)))
+
+
+def _web(url: str | None) -> str | None:
+    url = (url or "").strip().split(";")[0].strip()
+    if not url:
+        return None
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url.lstrip("/")
+    return clean_url(url)
+
+
+def _osm_address(t: dict) -> str | None:
+    if t.get("addr:full"):
+        return t["addr:full"]
+    street = " ".join(x for x in (t.get("addr:street"), t.get("addr:housenumber")) if x)
+    parts = [street, t.get("addr:suburb") or t.get("addr:neighbourhood"),
+             " ".join(x for x in (t.get("addr:postcode"), t.get("addr:city")) if x), t.get("addr:state")]
+    return ", ".join(p for p in parts if p) or None
+
+
+def parse_overpass(data: dict, center: tuple[float, float] | None = None) -> list[dict]:
+    """Elementos de Overpass -> lugares (con nombre primero y luego por distancia)."""
+    places, seen = [], set()
+    for el in (data or {}).get("elements") or []:
+        t = el.get("tags") or {}
+        key = next((k for k in _POI_KEYS if t.get(k)), None)
+        if not key:          # una calle o un barrio que se llama como la búsqueda, no un negocio
+            continue
+        lat = el.get("lat", (el.get("center") or {}).get("lat"))
+        lon = el.get("lon", (el.get("center") or {}).get("lon"))
+        if lat is None or lon is None:
+            continue
+        name = t.get("name") or t.get("brand") or ""
+        dk = (_fold(name), round(lat, 3), round(lon, 3))
+        if name and dk in seen:              # el mismo negocio como punto y como edificio
+            continue
+        seen.add(dk)
+        emails = [e.strip() for e in (t.get("email") or t.get("contact:email") or "").split(";") if e.strip()]
+        p = {
+            "name": name,
+            "category": t[key].replace("_", " "),
+            "address": _osm_address(t),
+            "phone": t.get("phone") or t.get("contact:phone") or t.get("contact:mobile"),
+            "website": _web(t.get("website") or t.get("contact:website") or t.get("url")),
+            "emails": emails,
+            "opening_hours": t.get("opening_hours"),
+            "cuisine": t.get("cuisine"),
+            "lat": lat, "lon": lon,
+            "maps_url": f"https://www.openstreetmap.org/{el.get('type')}/{el.get('id')}",
+            "id": f"osm:{el.get('type')}/{el.get('id')}",
+        }
+        if center:
+            p["distance_m"] = haversine_m(center[0], center[1], lat, lon)
+        places.append({k: v for k, v in p.items() if k == "name" or v not in (None, "")})
+    places.sort(key=lambda p: (not p.get("name"), p.get("distance_m", 0)))
+    return places
+
+
+def parse_google_places(data: dict, center: tuple[float, float] | None = None) -> list[dict]:
+    places = []
+    for g in (data or {}).get("places") or []:
+        loc = g.get("location") or {}
+        lat, lon = loc.get("latitude"), loc.get("longitude")
+        hours = ((g.get("regularOpeningHours") or {}).get("weekdayDescriptions")) or []
+        p = {
+            "name": (g.get("displayName") or {}).get("text") or "",
+            "category": (g.get("primaryTypeDisplayName") or {}).get("text")
+                        or ((g.get("types") or [""])[0]).replace("_", " "),
+            "address": g.get("formattedAddress"),
+            "phone": g.get("nationalPhoneNumber") or g.get("internationalPhoneNumber"),
+            "website": _web(g.get("websiteUri")),
+            "emails": [],
+            "opening_hours": "; ".join(hours) or None,
+            "rating": g.get("rating"),
+            "reviews": g.get("userRatingCount"),
+            "lat": lat, "lon": lon,
+            "maps_url": g.get("googleMapsUri"),
+            "status": g.get("businessStatus"),
+            "id": f"google:{g.get('id')}" if g.get("id") else None,
+        }
+        if center and lat is not None and lon is not None:
+            p["distance_m"] = haversine_m(center[0], center[1], lat, lon)
+        places.append({k: v for k, v in p.items() if k == "name" or v not in (None, "")})
+    return places
+
+
+# ---------- Correos publicados en la web del negocio ----------
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}")
+_EMAIL_JUNK_TLD = re.compile(r"\.(png|jpe?g|gif|svg|webp|avif|css|js)$", re.I)
+_EMAIL_JUNK_DOMAINS = ("example.com", "example.org", "domain.com", "email.com", "sentry.io",
+                       "wixpress.com", "sentry-next.wixpress.com", "yourdomain.com", "tudominio.com")
+_CONTACT_PATH = re.compile(r"contact|contacto|contactanos|contactenos|escribenos")
+_ABOUT_PATH = re.compile(r"nosotros|about|acerca|quienes|empresa|aviso|privacidad|privacy|impressum|legal")
+
+
+def _valid_email(addr: str) -> str | None:
+    addr = addr.strip().strip(".").lower()
+    if not _EMAIL.fullmatch(addr) or _EMAIL_JUNK_TLD.search(addr):
+        return None
+    domain = addr.rsplit("@", 1)[1]
+    if any(domain == d or domain.endswith("." + d) for d in _EMAIL_JUNK_DOMAINS):
+        return None
+    return addr
+
+
+def extract_emails(html: str) -> list[str]:
+    """Correos publicados en una página: enlaces mailto: y texto visible (no scripts ni estilos)."""
+    soup = _soup(html)
+    found: dict[str, None] = {}
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.lower().startswith("mailto:"):
+            for part in unquote(href[7:]).split("?")[0].split(","):
+                if (e := _valid_email(part)):
+                    found[e] = None
+    for tag in soup(["script", "style", "noscript", "template"]):
+        tag.decompose()
+    for m in _EMAIL.finditer(soup.get_text(" ")):
+        if (e := _valid_email(m.group(0))):
+            found[e] = None
+    return list(found)[:MAX_EMAILS_PER_PLACE]
+
+
+def contact_links(html: str, base_url: str, limit: int = MAX_EMAIL_PAGES - 1) -> list[str]:
+    """Hasta `limit` páginas del mismo sitio con pinta de contacto (primero) o de 'nosotros'."""
+    internal, _ = extract_links(html, base_url)
+    scored = []
+    for u in internal:
+        path = _fold(unquote(urlparse(u).path))
+        if _CONTACT_PATH.search(path):
+            scored.append((0, len(u), u))
+        elif _ABOUT_PATH.search(path):
+            scored.append((1, len(u), u))
+    return [u for _, _, u in sorted(scored)[:limit]]
+
+
+def write_places_file(places: list[dict], path: str) -> str:
+    """Guarda los lugares en .csv (UTF-8 con BOM, para Excel) o .jsonl. Devuelve la ruta absoluta."""
+    import csv
+
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext not in (".csv", ".jsonl"):
+        raise ValueError("--out debe terminar en .csv o .jsonl")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if ext == ".jsonl":
+        with p.open("w", encoding="utf-8", newline="\n") as f:
+            for place in places:
+                f.write(json.dumps(place, ensure_ascii=False) + "\n")
+    else:
+        with p.open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(PLACES_CSV_COLUMNS)
+            for place in places:
+                w.writerow(["; ".join(v) if isinstance(v := place.get(c), list) else ("" if v is None else v)
+                            for c in PLACES_CSV_COLUMNS])
+    return str(p.resolve())
 
 
 # --------------------------------------------------------------------------- #
@@ -2546,6 +2892,289 @@ class Scraper:
                                  "(suele bloquear a clientes automáticos). " + SEARCH_SETUP_HINT,
                         "blocked": True}
             return {"results": hits, "more": False}
+
+    # ---------- Lugares y negocios ----------
+    async def places(self, query: str, near: str | None = None, limit: int = 20, provider: str | None = None,
+                     radius_m: int | None = None, bbox: str | None = None, tags: list[str] | None = None,
+                     emails: bool = False, use_cache: bool = True) -> dict:
+        """Negocios y lugares por categoría o nombre cerca de un sitio (OpenStreetMap o Google Places
+        API). Con emails=True visita la web de cada uno para buscar correos publicados.
+        Nunca lanza excepciones."""
+        query = " ".join((query or "").split())
+        near = " ".join((near or "").split()) or None
+        tags = [t for t in (tags or []) if t.strip()]
+        out: dict = {"success": False, "query": query}
+        if near:
+            out["near"] = near
+        if not query and not tags:
+            out["error"] = "Indica qué buscar (p. ej. \"cafeterías\") o una etiqueta con --tag."
+            return out
+        try:
+            prov = places_provider(provider)
+            box = parse_bbox(bbox) if bbox else None
+            tag_filters = [parse_osm_tag(t) for t in tags]
+        except ValueError as e:
+            out["error"] = str(e)
+            return out
+        if radius_m is not None and not 1 <= int(radius_m) <= MAX_PLACES_RADIUS:
+            out["error"] = f"El radio debe estar entre 1 y {MAX_PLACES_RADIUS} metros."
+            return out
+        if box and radius_m is not None:
+            out["error"] = "Usa --radius o --bbox, no ambos."
+            return out
+        if prov == "osm" and not near and not box:
+            out["error"] = "Con OpenStreetMap indica dónde buscar: --near \"Ciudad, Estado\" o --bbox."
+            return out
+        warnings = []
+        if tags and prov == "google":
+            warnings.append("--tag solo aplica a OpenStreetMap; se ignoró con Google.")
+        if prov == "google" and not query:
+            out["error"] = "Con Google Places hace falta texto de búsqueda (--tag es solo para OpenStreetMap)."
+            return out
+        cap = MAX_PLACES_GOOGLE if prov == "google" else MAX_PLACES_OSM
+        if int(limit) > cap:
+            warnings.append(f"--limit se redujo a {cap}, el máximo con {prov}.")
+        limit = max(1, min(int(limit), cap))
+        out["provider"] = prov
+        lang, region = _primary_lang(self.headers["Accept-Language"])
+        endpoints = [os.environ.get("SCRAPER_NOMINATIM_URL", ""), os.environ.get("SCRAPER_OVERPASS_URL", "")]
+        key = "places:" + json.dumps([prov, endpoints, query, near, limit, radius_m, box, tag_filters, lang, region])
+
+        res = self.cache.get(key) if use_cache else None
+        if res is not None:
+            out["cached"] = True
+        else:
+            try:
+                if prov == "google":
+                    res = await self._places_google(query, near, limit, radius_m, box, lang, region, use_cache)
+                else:
+                    res = await self._places_osm(query, near, limit, radius_m, box, tag_filters, lang, use_cache)
+            except httpx.HTTPError as e:
+                res = {"error": f"No se pudo consultar {prov}: {type(e).__name__}: {e}"}
+            except ValueError:
+                res = {"error": f"{prov} no devolvió JSON válido; inténtalo de nuevo en un momento."}
+            if not res.get("error") and use_cache:
+                self.cache.set(key, res)
+        if res.get("error"):
+            out["error"] = res["error"]
+            return out
+
+        places = [{"position": i + 1, **p} for i, p in enumerate(res.get("places", [])[:limit])]
+        for k in ("center", "radius_m", "bbox"):
+            if res.get(k) is not None:
+                out[k] = res[k]
+        if prov == "osm":
+            out["attribution"] = OSM_ATTRIBUTION
+        if res.get("warning"):
+            warnings.append(res["warning"])
+        if not places:
+            warnings.append("Sin resultados: prueba otra palabra, un radio mayor (--radius) o una etiqueta "
+                            "de OSM (--tag amenity=...).")
+        if emails and places:
+            await self._find_emails(places, use_cache)
+            out["emails_found"] = sum(1 for p in places if p.get("emails"))
+        out.update(success=True, results_total=len(places))
+        if warnings:
+            out["warning"] = " ".join(warnings)
+        out["places"] = places
+        return out
+
+    def _tool_client(self, timeout: float | None = None) -> httpx.AsyncClient:
+        """Cliente para servicios que configura el usuario (Nominatim, Overpass, Google): no pasa por
+        el filtro anti-SSRF y se identifica como la herramienta, como piden sus políticas de uso."""
+        return httpx.AsyncClient(timeout=timeout or self.timeout, follow_redirects=True, verify=_ssl_context(),
+                                 headers={"User-Agent": TOOL_USER_AGENT,
+                                          "Accept-Language": self.headers["Accept-Language"]})
+
+    async def geocode(self, place: str, use_cache: bool = True) -> dict | None:
+        """Coordenadas de un lugar con Nominatim (OpenStreetMap): {lat, lon, name} o None."""
+        endpoint = os.environ.get("SCRAPER_NOMINATIM_URL", "").strip() or NOMINATIM_ENDPOINT
+        key = "geocode:" + json.dumps([endpoint, place, self.headers["Accept-Language"]])
+        if use_cache and (hit := self.cache.get(key)) is not None:
+            return hit.get("result")
+        lang, _ = _primary_lang(self.headers["Accept-Language"])
+        params = {"q": place, "format": "jsonv2", "limit": 1}
+        if lang:
+            params["accept-language"] = lang
+        async with self._tool_client() as client:
+            r = await client.get(endpoint, params=params)
+            if r.status_code in (403, 429):
+                raise httpx.HTTPStatusError(
+                    f"Nominatim rechazó la petición (HTTP {r.status_code}); espera un momento.",
+                    request=r.request, response=r)
+            r.raise_for_status()
+            data = r.json()
+        result = None
+        if isinstance(data, list) and data:
+            d = data[0]
+            result = {"lat": float(d["lat"]), "lon": float(d["lon"]), "name": d.get("display_name")}
+        if use_cache:
+            self.cache.set(key, {"result": result})
+        return result
+
+    async def _places_osm(self, query, near, limit, radius_m, box, tag_filters, lang, use_cache) -> dict:
+        center = None
+        res: dict = {}
+        if near:
+            geo = await self.geocode(near, use_cache)
+            if not geo:
+                return {"error": f"No encontré «{near}» en OpenStreetMap; escribe ciudad, estado y país "
+                                 "(p. ej. \"Aguascalientes, México\") o usa --bbox."}
+            center = (geo["lat"], geo["lon"])
+            res["center"] = {"lat": geo["lat"], "lon": geo["lon"], "name": geo.get("name")}
+        if box:
+            area = "({:.6f},{:.6f},{:.6f},{:.6f})".format(*box)
+            res["bbox"] = list(box)
+            if not center:
+                center = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        else:
+            radius = int(radius_m or DEFAULT_PLACES_RADIUS)
+            area = f"(around:{radius},{center[0]:.6f},{center[1]:.6f})"
+            res["radius_m"] = radius
+        filters, name_re = osm_filters(query)
+        filters += [f for f in tag_filters if f not in filters]
+        if not filters and not name_re:
+            return {"error": "No entendí qué buscar; usa palabras como \"farmacias\" o --tag amenity=pharmacy."}
+        ql = build_overpass_query(filters, name_re, area, min(max(limit * 5, 100), 1000))
+        custom = os.environ.get("SCRAPER_OVERPASS_URL", "").strip()
+        endpoints = (custom,) if custom else OVERPASS_ENDPOINTS
+        data, failures = None, []
+        # Las instancias públicas a veces tardan 30-40 s en una búsqueda por nombre: margen amplio
+        async with self._tool_client(timeout=max(self.timeout, OVERPASS_TIMEOUT + 15)) as client:
+            for endpoint in endpoints:
+                host = urlparse(endpoint).hostname or endpoint
+                try:
+                    r = await client.post(endpoint, data={"data": ql})
+                except httpx.TimeoutException:
+                    failures.append(f"{host}: tiempo agotado")
+                    continue
+                except httpx.TransportError as e:
+                    failures.append(f"{host}: {type(e).__name__}")
+                    continue
+                if r.status_code == 400:
+                    return {"error": "Overpass rechazó la consulta (HTTP 400); revisa las etiquetas de --tag."}
+                if r.status_code != 200:
+                    failures.append(f"{host}: HTTP {r.status_code}")
+                    continue
+                if "json" not in r.headers.get("content-type", ""):
+                    m = re.search(r"Error</strong>:\s*(.*?)</p>", r.text, re.S)
+                    failures.append(f"{host}: " + (_strip_tags(m.group(1)).strip()[:120] if m else "no devolvió JSON"))
+                    continue
+                d = r.json()
+                remark = (d.get("remark") or "").lower()
+                if "runtime error" in remark or "timed out" in remark:
+                    failures.append(f"{host}: {d['remark'].strip()[:120]}")
+                    continue
+                data = d
+                break
+        if data is None:
+            return {"error": "Ninguna instancia de Overpass respondió (" + "; ".join(failures) + "). "
+                             "Suelen estar saturadas un rato: repite en unos minutos o usa un radio menor."}
+        res["places"] = parse_overpass(data, center)
+        if name_re and not tag_filters:
+            res["warning"] = ("No reconocí la categoría; busqué negocios cuyo nombre contiene esas palabras. "
+                              "Para una categoría exacta usa --tag (p. ej. --tag shop=car_repair).")
+        return res
+
+    async def _places_google(self, query, near, limit, radius_m, box, lang, region, use_cache) -> dict:
+        api_key = os.environ.get("GOOGLE_PLACES_API_KEY", "").strip()
+        if not api_key:
+            return {"error": "Falta GOOGLE_PLACES_API_KEY con una clave de Places API (New)."}
+        res: dict = {}
+        center = None
+        body: dict = {"textQuery": f"{query}, {near}" if near else query, "pageSize": min(limit, 20)}
+        if lang:
+            body["languageCode"] = lang
+        if region:
+            body["regionCode"] = region.lower()
+        if box:
+            s, w, n, e = box
+            body["locationRestriction"] = {"rectangle": {"low": {"latitude": s, "longitude": w},
+                                                         "high": {"latitude": n, "longitude": e}}}
+            res["bbox"] = list(box)
+            center = ((s + n) / 2, (w + e) / 2)
+        elif radius_m and near:
+            geo = await self.geocode(near, use_cache)
+            if not geo:
+                return {"error": f"No encontré «{near}» para centrar el radio; escribe ciudad, estado y país."}
+            center = (geo["lat"], geo["lon"])
+            res.update(center={"lat": geo["lat"], "lon": geo["lon"], "name": geo.get("name")},
+                       radius_m=int(radius_m))
+            body["locationBias"] = {"circle": {"center": {"latitude": center[0], "longitude": center[1]},
+                                               "radius": float(radius_m)}}
+        hdrs = {"X-Goog-Api-Key": api_key, "Content-Type": "application/json",
+                "X-Goog-FieldMask": ",".join(f"places.{f}" for f in GOOGLE_FIELDS) + ",nextPageToken"}
+        places: list[dict] = []
+        async with self._tool_client() as client:
+            for _ in range(3):
+                r = await client.post(GOOGLE_PLACES_ENDPOINT, json=body, headers=hdrs)
+                if r.status_code in (401, 403):
+                    return {"error": "Google rechazó la clave: revisa GOOGLE_PLACES_API_KEY y que "
+                                     "\"Places API (New)\" esté activada en tu proyecto con facturación."}
+                if r.status_code == 429:
+                    return {"error": "Se agotó la cuota de Google Places (429); espera o revisa tu proyecto."}
+                if r.status_code == 400:
+                    msg = ((r.json() if r.content else {}).get("error") or {}).get("message", "")
+                    return {"error": f"Google rechazó la búsqueda (HTTP 400): {msg}".strip()}
+                r.raise_for_status()
+                data = r.json()
+                places += parse_google_places(data, center)
+                token = data.get("nextPageToken")
+                if len(places) >= limit or not token:
+                    break
+                body["pageToken"] = token
+        res["places"] = places[:limit]
+        return res
+
+    async def _find_emails(self, places: list[dict], use_cache: bool) -> None:
+        sem = asyncio.Semaphore(3)
+
+        async def one(p: dict) -> None:
+            if not p.get("website") or p.get("emails"):
+                return
+            async with sem:
+                try:
+                    found, checked, err = await self._site_emails(p["website"], use_cache)
+                except Exception as e:  # noqa: BLE001 - un sitio roto no tumba la lista
+                    found, checked, err = [], 0, f"{type(e).__name__}: {e}"
+            p["emails"] = found
+            p["email_pages_checked"] = checked
+            if err and not found:
+                p["email_error"] = err
+
+        await asyncio.gather(*(one(p) for p in places))
+
+    async def _site_emails(self, url: str, use_cache: bool) -> tuple[list[str], int, str | None]:
+        """Correos publicados en la web de un negocio: la página indicada y, si no hay, hasta 3
+        páginas de contacto del mismo sitio. Respeta robots.txt y el filtro anti-SSRF; sin navegador."""
+        key = "emails:" + dedupe_key(url)
+        if use_cache and (hit := self.cache.get(key)) is not None:
+            return hit["emails"], hit["checked"], hit.get("error")
+        queue, checked, err = [url], 0, None
+        found: dict[str, None] = {}
+        i = 0
+        while i < len(queue) and i < MAX_EMAIL_PAGES:
+            u = queue[i]
+            i += 1
+            if not (await self.robots(u)).can_fetch(u):
+                err = err or "robots.txt no permite leer esa página"
+                continue
+            r = await self.fetch_http(u)
+            checked += 1
+            if r.error or r.kind != "html" or not r.text:
+                err = err or (r.error or f"la página no es HTML ({r.kind})")
+                continue
+            for e in extract_emails(r.text):
+                found[e] = None
+            if found:
+                break
+            if i == 1:
+                base = r.final_url or u
+                queue += [c for c in contact_links(r.text, base) if same_site(c, base)]
+        emails = list(found)[:MAX_EMAILS_PER_PLACE]
+        if use_cache:
+            self.cache.set(key, {"emails": emails, "checked": checked, "error": err})
+        return emails, checked, err
 
 
 # --------------------------------------------------------------------------- #

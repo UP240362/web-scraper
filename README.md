@@ -5,7 +5,8 @@
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
 Convierte páginas web, PDFs y archivos locales en **Markdown limpio para un LLM**, busca en la
-web, lista las URLs de un sitio y lo rastrea. Es una herramienta de línea de comandos que siempre imprime **un único objeto JSON** por
+web, lista las URLs de un sitio y lo rastrea, y encuentra negocios de una zona (con teléfono, web y
+correos publicados) para exportarlos a CSV. Es una herramienta de línea de comandos que siempre imprime **un único objeto JSON** por
 stdout, pensada para que la use un agente (por ejemplo, como *skill* de Claude Code) o un script.
 
 ```powershell
@@ -13,6 +14,7 @@ python cli.py https://ejemplo.com/articulo                  # una página → Ma
 python cli.py map https://ejemplo.com --search precios      # qué URLs tiene el sitio
 python cli.py crawl https://docs.ejemplo.com --max-pages 30 --out-dir rastreo
 python cli.py search "ley federal del trabajo vacaciones" --limit 5
+python cli.py places cafeterías --near "Aguascalientes, México" --out cafes.csv   # negocios de una zona
 python cli.py C:\Users\ana\Documents\ventas.csv              # archivo local → tabla Markdown
 ```
 
@@ -30,6 +32,10 @@ python cli.py C:\Users\ana\Documents\ventas.csv              # archivo local →
 - **Búsqueda web** (`search`): título, URL y resumen de cada resultado, con filtro por sitio y
   lectura opcional de las primeras páginas (`--scrape 3`). Usa una instancia de SearXNG o la API
   de Brave Search si las configuras; si no, intenta DuckDuckGo.
+- **Negocios y lugares** (`places`): cafeterías, dentistas, talleres… cerca de una ciudad o
+  dentro de un rectángulo, con dirección, teléfono, web, horario y coordenadas, desde
+  OpenStreetMap (gratis) o la API oficial de Google Places. `--emails` busca los correos que cada
+  negocio publica en su web y `--out` guarda la lista en CSV o JSONL.
 - **Archivos locales**: `scrape` acepta una ruta en lugar de una URL y lee PDF, HTML, CSV/TSV
   (como tabla Markdown), JSON, Markdown, texto y XML, sin red ni caché.
 - **Acciones en la página**: clic, escribir, teclas, scroll infinito y esperas antes de extraer
@@ -189,6 +195,36 @@ El buscador se elige con variables de entorno, en este orden:
 
 `--provider` fuerza uno en concreto. Los resultados se guardan en la caché como las páginas.
 
+### places: negocios y lugares de una zona
+
+```powershell
+python cli.py places cafeterías --near "Aguascalientes, México" --radius 2km
+python cli.py places dentistas --near "Coyoacán, Ciudad de México" --emails --out dentistas.csv
+python cli.py places --tag shop=car_repair --bbox 21.85,-102.33,21.91,-102.26
+```
+
+Devuelve `places` con `name`, `category`, `address`, `phone`, `website`, `emails`,
+`opening_hours`, `lat`, `lon`, `distance_m` y `maps_url`. Entiende categorías comunes en español e
+inglés; si no reconoce la palabra, busca por nombre del negocio ("Oxxo"). `--tag` acepta cualquier
+[etiqueta de OpenStreetMap](https://wiki.openstreetmap.org/wiki/Map_features).
+
+| Fuente | Cómo activarla | Notas |
+|---|---|---|
+| [OpenStreetMap](https://www.openstreetmap.org/) | (por defecto) | Gratis y sin clave: [Nominatim](https://nominatim.org/) ubica `--near` y [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) busca los lugares (si una instancia está saturada prueba la siguiente). Datos bajo licencia [ODbL](https://www.openstreetmap.org/copyright): cita la fuente al compartirlos. Tiene menos teléfonos y webs que Google. |
+| [Google Places API (New)](https://developers.google.com/maps/documentation/places/web-service/text-search) | `GOOGLE_PLACES_API_KEY=...` | API oficial: añade calificación, número de reseñas y estado del negocio. Requiere un proyecto de Google Cloud con facturación; tiene una cuota gratuita mensual, revisa los precios. Hasta 60 resultados por búsqueda. |
+
+`--emails` visita la web de cada negocio y, si ahí no hay correo, hasta tres páginas de contacto
+del mismo sitio, con las mismas reglas que el resto de la herramienta: respeta `robots.txt`, no
+entra a redes internas y no usa navegador.
+
+**Por qué no raspa Google Maps**: los términos de Google lo prohíben, `robots.txt` de google.com
+veta los endpoints que usan esos scrapers y para volúmenes grandes dependen de rotar proxies para
+evitar bloqueos. Este proyecto usa solo fuentes que lo permiten.
+
+**Correos y datos personales**: muchos correos de negocios pequeños son de una persona. Úsalos
+para contactar al negocio, no para envíos masivos: en México la LFPDPPP protege los datos
+personales, y otras jurisdicciones tienen reglas similares, además de las leyes antispam.
+
 ### Archivos locales
 
 ```powershell
@@ -250,6 +286,9 @@ Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.tx
 | `SCRAPER_SEARXNG_URL` | Instancia de SearXNG para `search` (puede ser local) |
 | `BRAVE_API_KEY` | Clave de la API de Brave Search para `search` |
 | `SCRAPER_SEARCH_PROVIDER` | Buscador por defecto: `auto`, `searxng`, `brave` o `duckduckgo` |
+| `GOOGLE_PLACES_API_KEY` | Clave de Google Places API (New) para `places` |
+| `SCRAPER_PLACES_PROVIDER` | Fuente por defecto de `places`: `auto`, `osm` o `google` |
+| `SCRAPER_NOMINATIM_URL` / `SCRAPER_OVERPASS_URL` | Usar tu propia instancia de Nominatim u Overpass |
 
 ## Licencia
 

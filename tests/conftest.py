@@ -15,7 +15,8 @@ def _isolated_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(scraper.DiskCache.__init__, "__defaults__", (tmp_path / "cache",))
     # Variables del entorno del usuario que cambiarían el comportamiento esperado por los tests
     for var in ("SCRAPER_ACCEPT_LANGUAGE", "SCRAPER_ALLOW_PRIVATE", "SCRAPER_SEARXNG_URL", "BRAVE_API_KEY",
-                "SCRAPER_SEARCH_PROVIDER"):
+                "SCRAPER_SEARCH_PROVIDER", "GOOGLE_PLACES_API_KEY", "SCRAPER_PLACES_PROVIDER",
+                "SCRAPER_NOMINATIM_URL", "SCRAPER_OVERPASS_URL"):
         monkeypatch.delenv(var, raising=False)
     scraper.DiskCache._pruned_dirs.clear()
 

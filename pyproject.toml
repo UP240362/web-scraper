@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-scraper-skill"
-version = "0.5.0"
-description = "Web y archivos a Markdown para LLMs: scrape, map, crawl y search desde la línea de comandos, con salida JSON."
+version = "0.6.0"
+description = "Web y archivos a Markdown para LLMs: scrape, map, crawl, search y places (negocios de una zona) desde la línea de comandos, con salida JSON."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["scraper", "web-scraping", "markdown", "llm", "playwright", "crawler", "pdf", "search", "csv"]
+keywords = ["scraper", "web-scraping", "markdown", "llm", "playwright", "crawler", "pdf", "search", "csv", "openstreetmap", "places"]
 
 # Las mismas que requirements.txt (todas con licencias permisivas)
 dependencies = [

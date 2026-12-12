@@ -5,6 +5,7 @@ Interfaz de línea de comandos para agentes. Siempre imprime JSON por stdout.
   python cli.py map URL [--search "palabras"] [--limit N]
   python cli.py crawl URL [--max-depth N] [--max-pages N] [--include REGEX] [--exclude REGEX] [--max-time S] ...
   python cli.py search "palabras" [--limit N] [--site dominio] [--scrape N] [--provider searxng|brave|duckduckgo]
+  python cli.py places "cafeterías" --near "Ciudad, Estado" [--radius 2km] [--emails] [--out lugares.csv]
 
 `scrape` también acepta la ruta de un archivo local (PDF, HTML, CSV/TSV, JSON, Markdown, texto, XML).
 
@@ -17,16 +18,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from scraper import (DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, MAX_SEARCH_RESULTS, MAX_SEARCH_SCRAPE,  # noqa: E402
-                     SEARCH_PROVIDERS, Scraper, accept_language, local_path, paginate, parse_actions,
-                     parse_since)
+from scraper import (DEFAULT_MAX_TOKENS, MAX_CONCURRENCY, MAX_PLACES_OSM, MAX_PLACES_RADIUS,  # noqa: E402
+                     MAX_SEARCH_RESULTS, MAX_SEARCH_SCRAPE, PLACES_PROVIDERS, SEARCH_PROVIDERS, Scraper,
+                     accept_language, local_path, paginate, parse_actions, parse_bbox, parse_osm_tag,
+                     parse_since, write_places_file)
 
-COMMANDS = {"scrape", "map", "crawl", "search"}
+COMMANDS = {"scrape", "map", "crawl", "search", "places"}
 
 
 class ArgumentError(Exception):
@@ -99,6 +102,33 @@ def _bounded(lo: int, hi: int):
             raise argparse.ArgumentTypeError(f"debe estar entre {lo} y {hi}")
         return n
     return check
+
+
+def _distance(value: str) -> int:
+    """Metros: 800, 800m, 2km o 1.5km."""
+    m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(km|m)?\s*", value.lower())
+    if not m:
+        raise argparse.ArgumentTypeError(f"distancia no válida: {value!r} (usa 800, 800m o 2km)")
+    n = float(m.group(1).replace(",", ".")) * (1000 if m.group(2) == "km" else 1)
+    if not 1 <= n <= MAX_PLACES_RADIUS:
+        raise argparse.ArgumentTypeError(f"debe estar entre 1 m y {MAX_PLACES_RADIUS // 1000} km")
+    return round(n)
+
+
+def _checked(fn):
+    def check(value: str) -> str:
+        try:
+            fn(value)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e)) from None
+        return value
+    return check
+
+
+def _out_file(value: str) -> str:
+    if Path(value).suffix.lower() not in (".csv", ".jsonl"):
+        raise argparse.ArgumentTypeError("debe terminar en .csv o .jsonl")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -195,6 +225,24 @@ def build_parser() -> argparse.ArgumentParser:
     qjs = q.add_mutually_exclusive_group()
     qjs.add_argument("--js", action="store_true", help="Con --scrape: forzar navegador")
     qjs.add_argument("--no-js", action="store_true", help="Con --scrape: nunca usar navegador")
+
+    pl = sub.add_parser("places", help="Negocios y lugares cerca de un sitio (OpenStreetMap o Google Places API)")
+    pl.add_argument("query", nargs="*", help="Qué buscar: categoría (cafeterías, farmacias...) o nombre")
+    common(pl, target=False)
+    pl.add_argument("--near", help="Dónde: \"Aguascalientes, México\", una colonia, una dirección...")
+    pl.add_argument("--radius", type=_distance, default=None,
+                    help="Radio alrededor de --near: 800, 800m o 2km (OSM: 5km por defecto; máximo 50km)")
+    pl.add_argument("--bbox", type=_checked(parse_bbox), default=None,
+                    help="Rectángulo minLat,minLon,maxLat,maxLon en lugar de --near/--radius")
+    pl.add_argument("--tag", action="append", default=[], type=_checked(parse_osm_tag),
+                    help="Etiqueta de OpenStreetMap, p. ej. shop=car_repair (repetible)")
+    pl.add_argument("--limit", type=_bounded(1, MAX_PLACES_OSM), default=20,
+                    help=f"Máximo de lugares (20; OSM hasta {MAX_PLACES_OSM}, Google hasta 60)")
+    pl.add_argument("--provider", choices=PLACES_PROVIDERS, default=None,
+                    help="Fuente (auto = Google si hay GOOGLE_PLACES_API_KEY, si no OpenStreetMap)")
+    pl.add_argument("--emails", action="store_true",
+                    help="Visita la web de cada negocio (y hasta 3 páginas de contacto) para buscar correos publicados")
+    pl.add_argument("--out", type=_out_file, default=None, help="Guarda los lugares en un archivo .csv o .jsonl")
     return p
 
 
@@ -242,6 +290,19 @@ async def run(args) -> dict:
                 render_js=True if args.js else (False if args.no_js else None),
                 page_chars=args.page_chars, use_cache=not args.no_cache,
             )
+        if args.command == "places":
+            res = await s.places(
+                " ".join(args.query), near=args.near, limit=args.limit, provider=args.provider,
+                radius_m=args.radius, bbox=args.bbox, tags=args.tag, emails=args.emails,
+                use_cache=not args.no_cache,
+            )
+            if res.get("success") and args.out:
+                try:
+                    res["saved_to"] = write_places_file(res["places"], args.out)
+                except (OSError, ValueError) as e:
+                    res["save_error"] = f"No se pudo guardar {args.out}: {e}"
+                res = {k: v for k, v in res.items() if k != "places"} | {"places": res["places"]}
+            return res
         if args.command == "map":
             return await s.map(args.url, search=args.search, limit=args.limit,
                                include_subdomains=args.subdomains, use_sitemap=not args.no_sitemap,
