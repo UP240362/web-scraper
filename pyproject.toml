@@ -36,6 +36,7 @@ web-scraper = "cli:main"
 
 [tool.setuptools]
 py-modules = ["cli", "scraper"]
+packages = ["webscraper"]
 
 [project.urls]
 Repository = "https://github.com/UP240362/web-scraper"

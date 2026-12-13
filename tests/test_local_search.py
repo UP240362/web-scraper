@@ -11,6 +11,7 @@ import scraper
 from conftest import LONG, page
 from scraper import Scraper, local_path, parse_brave, parse_duckduckgo, parse_searxng, search_provider
 from test_parse import _tiny_pdf
+from webscraper import content
 
 HTML = {"content-type": "text/html; charset=utf-8"}
 
@@ -52,7 +53,7 @@ async def test_local_tsv_and_ragged_rows(tmp_path):
 
 
 async def test_local_html_json_text_and_pdf(tmp_path, monkeypatch):
-    monkeypatch.setattr(scraper, "pdf_engine", lambda: "pypdf")
+    monkeypatch.setattr(content, "pdf_engine", lambda: "pypdf")
     (tmp_path / "p.html").write_text(
         page('<h1>Título</h1><a href="https://web.test/x">web</a>' + LONG, "Mi página"), encoding="utf-8")
     (tmp_path / "d.json").write_text('{"a": [1, 2]}', encoding="utf-8")

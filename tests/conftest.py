@@ -6,12 +6,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import scraper  # noqa: E402
+from webscraper import places_search, util  # noqa: E402  (los parches van al módulo que usa cada nombre)
 
 
 @pytest.fixture(autouse=True)
 def _isolated_cache(tmp_path, monkeypatch):
     """Cada test con su propia caché vacía."""
-    monkeypatch.setattr(scraper, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(util, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(scraper.DiskCache.__init__, "__defaults__", (tmp_path / "cache",))
     # Variables del entorno del usuario que cambiarían el comportamiento esperado por los tests
     for var in ("SCRAPER_ACCEPT_LANGUAGE", "SCRAPER_ALLOW_PRIVATE", "SCRAPER_SEARXNG_URL", "BRAVE_API_KEY",
@@ -63,7 +64,7 @@ def fake_mail_dns(monkeypatch):
     async def fake(resolver, domain, dns):
         return table.get(domain, True)
 
-    monkeypatch.setattr(scraper, "_mail_domain_ok", fake)
+    monkeypatch.setattr(places_search, "_mail_domain_ok", fake)
     return table
 
 

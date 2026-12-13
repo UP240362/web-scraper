@@ -315,7 +315,7 @@ hace todo lento y puede bloquearlos mientras se usan.
 python -m venv $HOME\.venvs\web-scraper
 & $HOME\.venvs\web-scraper\Scripts\python -m pip install -r requirements-dev.txt -r requirements-pdf.txt
 & $HOME\.venvs\web-scraper\Scripts\python -m pytest -q
-& $HOME\.venvs\web-scraper\Scripts\python -m pyflakes scraper.py cli.py tests
+& $HOME\.venvs\web-scraper\Scripts\python -m pyflakes scraper.py cli.py webscraper tests
 ```
 
 Los tests no usan internet: simulan HTTP con `respx` y el navegador con un sustituto. Los
@@ -323,6 +323,14 @@ marcados `browser` (`tests/test_browser_real.py`) abren un Chromium real contra 
 local para probar SPAs, `--wait-for`, acciones, capturas y el bloqueo de red interna; se saltan
 si no hay navegador (`python -m playwright install chromium`). Para omitirlos:
 `pytest -m "not browser"`. En CI corren en su propio job con `SCRAPER_REQUIRE_BROWSER=1`.
+
+El código está en el paquete `webscraper/`: `core` (clase `Scraper`: scrape, map, crawl, search),
+`places_search` (modo places: OSM, DENUE, Google Places, Google Maps con Playwright y correos),
+`places` (giros, estados, zonas y unión de fuentes), `contacts` (correos, redes, teléfono,
+dirección), `export` (CSV, JSONL, Excel, mapa HTML y .vcf), `content` (HTML, PDF y archivos
+locales a Markdown), `tokens`, `search`, `actions` y `util` (URLs, caché, robots.txt). `scraper.py`
+reexporta todos sus nombres, así que `import scraper` sigue funcionando igual. En los tests, los
+parches de nombres del módulo van al módulo que los usa (por ejemplo `webscraper.content.pdf_engine`).
 
 Para regenerar el lock: crea un entorno virtual vacío, instala `requirements.txt` y guarda
 `python -m pip freeze` en `requirements.lock.txt`.

@@ -58,6 +58,7 @@ def test_paginate():
 import pytest  # noqa: E402
 
 import scraper  # noqa: E402
+from webscraper import content  # noqa: E402
 
 
 def _tiny_pdf(text: str = "Hola PDF de prueba") -> bytes:
@@ -84,7 +85,7 @@ def _tiny_pdf(text: str = "Hola PDF de prueba") -> bytes:
 
 
 def test_pdf_with_pypdf(monkeypatch):
-    monkeypatch.setattr(scraper, "pdf_engine", lambda: "pypdf")
+    monkeypatch.setattr(content, "pdf_engine", lambda: "pypdf")
     md, meta = scraper.pdf_to_markdown(_tiny_pdf())
     assert "Hola PDF de prueba" in md
     assert meta == {"title": "Documento de prueba", "pages": 1, "pdf_engine": "pypdf"}
@@ -92,7 +93,7 @@ def test_pdf_with_pypdf(monkeypatch):
 
 def test_pdf_with_pymupdf4llm(monkeypatch):
     pytest.importorskip("pymupdf4llm")
-    monkeypatch.setattr(scraper, "pdf_engine", lambda: "pymupdf4llm")
+    monkeypatch.setattr(content, "pdf_engine", lambda: "pymupdf4llm")
     md, meta = scraper.pdf_to_markdown(_tiny_pdf())
     assert "Hola PDF de prueba" in md and meta["pdf_engine"] == "pymupdf4llm"
 

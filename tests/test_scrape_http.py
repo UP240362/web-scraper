@@ -6,6 +6,7 @@ import respx
 import scraper
 from conftest import LONG, page
 from scraper import Scraper
+from webscraper import content
 
 HTML = {"content-type": "text/html; charset=utf-8"}
 
@@ -116,7 +117,7 @@ async def test_crawl_survives_conversion_error(monkeypatch, no_browser):
             raise RecursionError("DOM demasiado anidado")
         return real(html, *a, **k)
 
-    monkeypatch.setattr(scraper, "_markdown", flaky)
+    monkeypatch.setattr(content, "_markdown", flaky)
     async with Scraper(cache_ttl=0) as s:
         r = await s.crawl("https://s.test/", delay=0)
     by_url = {p["url"]: p for p in r["pages"]}

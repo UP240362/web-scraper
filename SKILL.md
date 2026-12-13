@@ -10,7 +10,7 @@ Herramienta local en Python que convierte la web en Markdown listo para un LLM. 
 sitio), `search` (busca en la web) y `places` (negocios y lugares de una zona). Siempre
 imprime **un único objeto JSON por stdout**. El código de salida es 0 si `success` es true y 1 si no.
 
-Los scripts (`cli.py`, `scraper.py`, `requirements*.txt`) están en la misma carpeta que este archivo.
+Los scripts (`cli.py`, `scraper.py`, el paquete `webscraper/`, `requirements*.txt`) están en la misma carpeta que este archivo.
 Llámala con la ruta completa, por ejemplo `python "<carpeta-de-la-skill>/cli.py" ...`.
 
 **Qué Python usar:** si existe el entorno virtual recomendado en el README, úsalo en lugar de

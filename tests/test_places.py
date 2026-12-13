@@ -11,6 +11,7 @@ import respx
 import cli
 import scraper
 from scraper import Scraper
+from webscraper import places_search
 
 
 OVERPASS = scraper.OVERPASS_ENDPOINTS[0]
@@ -569,7 +570,7 @@ STATE_GEO = [{"lat": "21.9", "lon": "-102.5", "display_name": "Aguascalientes, M
 @respx.mock
 async def test_places_denue_whole_state_pages(monkeypatch):
     monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
-    monkeypatch.setattr(scraper, "DENUE_PAGE", 2)
+    monkeypatch.setattr(places_search, "DENUE_PAGE", 2)
     geo = respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=STATE_GEO)
     rows = [{**DENUE_ROWS[0], "Id": str(i), "CLASE_ACTIVIDAD_ID": "541110"} for i in range(3)]
     area = respx.get(url__startswith=scraper.DENUE_BASE + "/BuscarAreaAct/").mock(side_effect=[
