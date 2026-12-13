@@ -287,6 +287,9 @@ DENUE, `legal_name` (razón social), `scian` (clase de actividad) y `staff` (per
 México se añaden `phone_e164` (teléfono en formato internacional, `+524491234567`, útil para
 WhatsApp o un CRM), `colonia`, `cp` y `municipio` cuando se pueden leer. Si la "web" de un negocio
 es su página de Facebook o Instagram, va en la columna `facebook`/`instagram` y no en `website`.
+Cada lugar trae `contact_score` (0 a 5: cuántas vías de contacto tiene entre teléfono, WhatsApp,
+correo, web y redes) para ordenar a quién contactar primero, y si tiene correo, `email_type`:
+`genérico` (info@, contacto@…), `personal` (cuenta de una persona en Gmail, Hotmail…) o `empresa`.
 
 | Bandera | Por defecto | Para qué |
 |---|---|---|
@@ -297,7 +300,8 @@ es su página de Facebook o Instagram, va en la columna `facebook`/`instagram` y
 | `--bbox` | — | Rectángulo `minLat,minLon,maxLat,maxLon` en lugar de `--near`/`--radius` |
 | `--tag clave=valor` | — | Categoría exacta de OpenStreetMap (repetible), p. ej. `amenity=dentist`, `shop=car_repair` |
 | `--limit N` | 20 | Máximo de lugares (OSM hasta 200, Google API hasta 60, DENUE y `todas` hasta 10000, `gmaps` hasta 5000) |
-| `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados, sus redes (`facebook`, `instagram`; TikTok, X, LinkedIn y YouTube en `social`) y su `whatsapp` (de los enlaces wa.me); respeta robots.txt, sin navegador. Responde `emails_found`, `social_found` y `whatsapp_found` |
+| `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados, sus redes (`facebook`, `instagram`; TikTok, X, LinkedIn y YouTube en `social`) y su `whatsapp` (de los enlaces wa.me); respeta robots.txt, sin navegador. Además revisa en el DNS que el dominio de cada correo reciba correo (registros MX; no envía nada): los que no, pasan a `emails_invalid` (suelen ser errores de dedo como `hotmail.fom`). Responde `emails_found`, `emails_invalid`, `social_found` y `whatsapp_found` |
+| `--verify-emails` | no | Solo la revisión de dominios de correo, sin visitar webs (útil con los correos que ya trae el DENUE) |
 | `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel), `.jsonl`, `.xlsx` (Excel con encabezado fijo y filtros) o `.html` (mapa con un punto por negocio, color según la fuente y ficha al hacer clic; necesita internet para verse). Repetible: `--out lista.xlsx --out mapa.html`. Responde `saved_to` |
 | `--compare anterior.csv` | — | Compara con una lista guardada antes con `--out` (.csv o .jsonl): cada lugar trae `change` (`nuevo` o `sin cambio`), `compare` resume los conteos y `gone` lista los que ya no aparecen (en los archivos van al final con `change: "ya no aparece"`) |
 | `--resume` | no | Continúa un recorrido de Google Maps que se cortó por el tope de tiempo o por un bloqueo, sin repetir las zonas ya leídas (se guarda una semana) |
@@ -364,9 +368,11 @@ Aguascalientes" sin aclarar, o pide el estado, usa `--estado Aguascalientes` (in
 municipios; la ciudad sola deja fuera a los de los otros municipios). Consulta a la vez
 Google Maps, el DENUE (si hay token), Google Places API (si hay clave) y OpenStreetMap, y une los
 resultados sin repetidos: cada lugar trae `sources` (de qué fuentes salió), `ids` y, si los nombres
-difieren, `other_names`. Dos registros se toman como el mismo negocio si comparten teléfono y están
-cerca, o si sus nombres coinciden y están a menos de ~150 m (los nombres genéricos como "Despacho
-Jurídico" solo se unen si están en el mismo punto). Tarda minutos: ponlo en segundo plano si tu
+difieren, `other_names`. Dos registros se toman como el mismo negocio si tienen el mismo número
+de notaría o correduría, si comparten teléfono y están cerca, si sus nombres se parecen (también
+con errores de captura: "Enlace legal" y "ENLACES LEGA") y están a menos de ~150 m, o si están en
+la misma calle y número y en esa dirección no hay otro negocio de la misma fuente (con un nombre
+genérico como "ABOGADOS" basta, salvo en edificios de oficinas: «interior 3», «piso 2»). Tarda minutos: ponlo en segundo plano si tu
 herramienta lo permite.
 
 `--provider gmaps` lee la web pública de Google Maps con el navegador. Cada búsqueda muestra como

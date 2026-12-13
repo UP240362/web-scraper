@@ -240,9 +240,13 @@ oficial y en Google según la categoría o el nombre. `--keep-all` los conserva 
 `--emails` visita la web de cada negocio y, si ahí no hay correo, hasta tres páginas de contacto
 del mismo sitio, con las mismas reglas que el resto de la herramienta: respeta `robots.txt`, no
 entra a redes internas y no usa navegador. De paso toma los enlaces a Facebook, Instagram, TikTok,
-X, LinkedIn, YouTube y WhatsApp (wa.me).
+X, LinkedIn, YouTube y WhatsApp (wa.me), y revisa en el DNS que el dominio de cada correo
+reciba correo (sin enviar nada): los que no, como `hotmail.fom`, pasan a `emails_invalid`.
+`--verify-emails` hace solo esa revisión, sin visitar webs.
 
-En México cada lugar trae además `phone_e164` (+52…), `colonia`, `cp` y `municipio`.
+En México cada lugar trae además `phone_e164` (+52…), `colonia`, `cp` y `municipio`. Todos traen
+`contact_score` (0 a 5 vías de contacto) y, si tienen correo, `email_type` (genérico, personal o
+empresa).
 
 ```bash
 # Excel y mapa a la vez; la próxima vez, comparar con la lista de hoy
@@ -259,7 +263,8 @@ extra.
 **Google Maps y todas las fuentes**: `--provider gmaps` lee la web pública de Google Maps con el
 navegador (sin proxies ni trucos contra la detección), dividiendo la zona cuando la lista de
 resultados se llena. `--provider todas` junta Google Maps, el DENUE, Google Places API (si hay
-clave) y OpenStreetMap sin repetidos:
+clave) y OpenStreetMap sin repetidos (une por número de notaría, teléfono, nombre parecido aunque
+tenga errores de captura, o misma calle y número cuando ahí no hay otro negocio):
 
 ```bash
 python cli.py places abogados --area "Aguascalientes, México" --provider todas --limit 10000 --out abogados.csv

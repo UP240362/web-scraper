@@ -1337,13 +1337,14 @@ OVERPASS_TIMEOUT = 60           # segundos que se le dan al servidor para la con
 GOOGLE_PLACES_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
 OSM_ATTRIBUTION = "© Colaboradores de OpenStreetMap, datos bajo licencia ODbL (openstreetmap.org/copyright)"
 # Las políticas de uso de Nominatim y Overpass piden un User-Agent que identifique a la aplicación
-TOOL_USER_AGENT = "web-scraper/0.11 (+https://github.com/UP240362/web-scraper)"
+TOOL_USER_AGENT = "web-scraper/0.12 (+https://github.com/UP240362/web-scraper)"
 GOOGLE_FIELDS = ("id", "displayName", "formattedAddress", "location", "types", "primaryTypeDisplayName",
                  "nationalPhoneNumber", "internationalPhoneNumber", "websiteUri", "rating",
                  "userRatingCount", "regularOpeningHours.weekdayDescriptions", "googleMapsUri",
                  "businessStatus")
-PLACES_CSV_COLUMNS = ("position", "name", "category", "address", "colonia", "cp", "municipio", "phone",
-                      "phone_e164", "whatsapp", "website", "emails", "facebook", "instagram", "social",
+PLACES_CSV_COLUMNS = ("position", "name", "contact_score", "category", "address", "colonia", "cp", "municipio",
+                      "phone", "phone_e164", "whatsapp", "website", "emails", "email_type", "emails_invalid",
+                      "facebook", "instagram", "social",
                       "opening_hours", "rating", "reviews", "lat", "lon", "distance_m", "maps_url",
                       "status", "legal_name", "scian", "sources", "relevant", "change", "id")
 CHECKPOINT_MAX_AGE = 7 * 86400  # un recorrido de Google Maps interrumpido se puede continuar durante una semana
@@ -1625,9 +1626,82 @@ def _phone_key(phone: str | None) -> str:
     return d[-10:] if len(d) >= 8 else ""
 
 
-def same_place(a: dict, b: dict) -> bool:
-    """¿Son el mismo negocio? Teléfono igual y cerca, o nombres parecidos muy cerca."""
+def _tok_like(x: str, y: str) -> bool:
+    """Misma palabra con errores de captura o abreviada: «enlace»/«enlaces», «juridic»/«juridicos»."""
+    if x == y:
+        return True
+    if min(len(x), len(y)) >= 4 and (x.startswith(y) or y.startswith(x)):
+        return True
+    if min(len(x), len(y)) < 5 or abs(len(x) - len(y)) > 1:
+        return False
+    if len(x) == len(y):          # una letra cambiada
+        return sum(c != d for c, d in zip(x, y)) == 1
+    a, b = (x, y) if len(x) < len(y) else (y, x)      # una letra de más o de menos
+    return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
+
+
+def _common_like(ma: set[str], mb: set[str]) -> int:
+    return sum(1 for x in ma if any(_tok_like(x, y) for y in mb))
+
+
+_NOTARY = re.compile(r"\b(notari[ao]s?|natari[ao]|correduria)\b(?:\s+public[ao])?(?:\s+(?:no|num|numero|n))?"
+                     r"\s+(\d{1,3})\b")
+
+
+def notary_number(name: str | None) -> str | None:
+    """«Notaría Pública No. 2», «NOTARIA NUMERO 58», «Correduría Pública #12» ->
+    "notaria 2", "notaria 58", "correduria 12" (una notaría y una correduría con el mismo número son otra cosa)."""
+    m = _NOTARY.search(" ".join(re.findall(r"[a-z0-9]+", _fold(name or ""))))
+    if not m:
+        return None
+    return ("correduria" if m.group(1) == "correduria" else "notaria") + " " + str(int(m.group(2)))
+
+
+_STREET_WORDS = {"calle", "c", "av", "avenida", "ave", "blvd", "boulevard", "bulevar", "prol", "prolongacion",
+                 "priv", "privada", "paseo", "p", "o", "calz", "calzada", "carr", "carretera", "cerrada", "cda",
+                 "andador", "circuito", "cto", "pte", "poniente", "ote", "oriente", "nte", "norte", "sur", "de",
+                 "del", "la", "las", "los", "el", "y", "gral", "general", "lic", "prof", "profesor", "dr", "ing",
+                 "sn", "km", "no", "num"}
+
+
+def address_key(address: str | None) -> tuple[frozenset, str] | None:
+    """(palabras de la calle, número exterior) de una dirección, o None si no trae número.
+    «Av. Francisco I. Madero 522, Col. Centro» -> ({"francisco", "madero"}, "522")."""
+    first = _fold((address or "").split(",")[0])
+    first = re.split(r"\b(?:int|interior|local|depto|departamento|piso|despacho|oficina)\b|-|#\s*\D", first)[0]
+    toks = re.findall(r"[a-z]+|\d+", first)
+    nums = [i for i, t in enumerate(toks) if t.isdigit()]
+    if not nums:
+        return None
+    i = nums[-1]
+    street = frozenset(t for t in toks[:i] if not t.isdigit() and len(t) >= 3 and t not in _STREET_WORDS)
+    street = street or frozenset(t for t in toks[:i] if t.isdigit())      # «Calle 67 105»
+    if not street or not 0 < int(toks[i]) < 100_000:
+        return None
+    return street, str(int(toks[i]))
+
+
+_BUILDING = re.compile(r"\b(?:int|interior|local|depto|departamento|piso|planta|despacho|oficina|of|torre|"
+                       r"edificio|plaza|suite)\b")
+
+
+def in_building(address: str | None) -> bool:
+    """¿La dirección es de un edificio o plaza con varias oficinas («Nieto 225-interior 29»)?"""
+    return bool(_BUILDING.search(_fold(address or "")))
+
+
+def same_address(a: dict, b: dict) -> bool:
+    ka, kb = address_key(a.get("address")), address_key(b.get("address"))
+    return bool(ka and kb and ka[1] == kb[1] and _common_like(ka[0], kb[0]) >= 1)
+
+
+def same_place(a: dict, b: dict, unique_address: bool = False) -> bool:
+    """¿Son el mismo negocio? Mismo número de notaría, teléfono igual y cerca, nombres parecidos muy
+    cerca o (si unique_address) misma calle y número cuando en esa dirección no hay otro negocio."""
     d = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+    ta, tb = notary_number(a.get("name")), notary_number(b.get("name"))
+    if ta and tb:
+        return ta == tb and d < 800
     pa, pb = _phone_key(a.get("phone")), _phone_key(b.get("phone"))
     if pa and pa == pb and d < 600:
         return True
@@ -1635,10 +1709,15 @@ def same_place(a: dict, b: dict) -> bool:
     if not na or not nb:
         return False
     ma, mb = na - _GENERIC_WORDS, nb - _GENERIC_WORDS
+    common = _common_like(ma, mb) if ma and mb else 0
+    if unique_address and d < 250 and same_address(a, b):
+        # mismo número de calle: basta un nombre genérico («ABOGADOS») si no es un edificio de oficinas
+        building = in_building(a.get("address")) or in_building(b.get("address"))
+        if common or (not building and (not ma or not mb)):
+            return True
     if not ma or not mb:
         # nombres genéricos ("Despacho Jurídico"): solo si son iguales y están en el mismo punto
         return na == nb and d < 25
-    common = len(ma & mb)
     sim = common / min(len(ma), len(mb))
     return common > 0 and ((d < 150 and sim >= 0.6) or (d < 400 and sim >= 0.99 and common >= 2))
 
@@ -1648,6 +1727,17 @@ def merge_places(by_source: list[tuple[str, list[dict]]], center: tuple[float, f
     datos que falten se completan con las otras. Cada lugar dice de qué fuentes salió."""
     merged: list[dict] = []
     grid: dict[tuple[int, int], list[dict]] = {}
+    # cuántos lugares de cada fuente hay en cada dirección: en un edificio de oficinas no se une por dirección
+    at_address = Counter()
+    for source, places in by_source:
+        for p in places:
+            k = address_key(p.get("address"))
+            if k:
+                at_address[(source, k[1], min(k[0]))] += 1
+
+    def alone(source, p):
+        k = address_key(p.get("address"))
+        return bool(k) and at_address[(source, k[1], min(k[0]))] == 1
 
     def cell(p):
         return int(math.floor(p["lat"] / 0.005)), int(math.floor(p["lon"] / 0.005))
@@ -1661,7 +1751,8 @@ def merge_places(by_source: list[tuple[str, list[dict]]], center: tuple[float, f
             for di in (-1, 0, 1):
                 for dj in (-1, 0, 1):
                     for q in grid.get((ci + di, cj + dj), ()):
-                        if source not in q["sources"] and same_place(q, p):
+                        if source not in q["sources"] and same_place(
+                                q, p, unique_address=alone(source, p) and alone(q["sources"][0], q)):
                             match = q
                             break
                     if match:
@@ -2198,6 +2289,53 @@ def _social_profile_path(net: str, u) -> str | None:
     if first in _SOCIAL_RESERVED or first.lstrip("@") in _SOCIAL_PLATFORM_ACCOUNTS or "." in first.strip("."):
         return None if not (net == "instagram" and "." in first) else "/" + segs[0]
     return "/" + segs[0]
+
+
+_FREE_MAIL = {"gmail.com", "googlemail.com", "hotmail.com", "hotmail.es", "outlook.com", "outlook.es", "live.com",
+              "live.com.mx", "yahoo.com", "yahoo.com.mx", "yahoo.es", "icloud.com", "me.com", "aol.com",
+              "prodigy.net.mx", "msn.com", "protonmail.com", "proton.me", "gmx.com", "zoho.com"}
+_GENERIC_MAIL = {"info", "informes", "informacion", "contacto", "contact", "contactanos", "hola", "hello", "ventas",
+                 "sales", "admin", "administracion", "recepcion", "atencion", "atencionaclientes", "clientes",
+                 "oficina", "despacho", "notaria", "facturacion", "facturas", "citas", "soporte", "servicio",
+                 "servicios", "office", "mail", "correo", "general", "comercial", "asesoria", "consultas",
+                 "juridico", "legal", "abogados", "gerencia", "direccion", "rh", "webmaster", "noreply"}
+
+
+async def _mail_domain_ok(resolver, domain: str, dns) -> bool | None:
+    """True si el dominio tiene MX (o, sin MX, una dirección A: RFC 5321); False si no existe, no tiene
+    ninguno de los dos o declara que no recibe correo (MX nulo); None si el DNS no respondió."""
+    try:
+        ans = await resolver.resolve(domain, "MX")
+        return any(str(r.exchange).rstrip(".") for r in ans)
+    except dns.resolver.NXDOMAIN:
+        return False
+    except (dns.resolver.NoAnswer, dns.resolver.NoNameservers):
+        pass
+    except (dns.exception.Timeout, dns.exception.DNSException):
+        return None
+    try:
+        await resolver.resolve(domain, "A")
+        return True
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return False
+    except dns.exception.DNSException:
+        return None
+
+
+def email_type(email: str) -> str:
+    """"genérico" (info@, contacto@…), "personal" (cuenta de una persona en Gmail, Hotmail…) o "empresa"
+    (nombre en el dominio propio del negocio)."""
+    local, _, domain = (email or "").lower().partition("@")
+    word = re.sub(r"[^a-z]", "", _fold(local))
+    if word in _GENERIC_MAIL or any(word.startswith(g) and len(g) >= 5 for g in _GENERIC_MAIL):
+        return "genérico"
+    return "personal" if domain in _FREE_MAIL else "empresa"
+
+
+def contact_score(p: dict) -> int:
+    """0 a 5: cuántas vías de contacto tiene (teléfono, WhatsApp, correo, web, redes)."""
+    return sum((bool(p.get("phone") or p.get("phone_e164")), bool(p.get("whatsapp")), bool(p.get("emails")),
+                bool(p.get("website")), bool(p.get("facebook") or p.get("instagram") or p.get("social"))))
 
 
 def set_social(p: dict, found: dict) -> None:
@@ -3852,7 +3990,7 @@ class Scraper:
                      emails: bool = False, use_cache: bool = True, area: str | None = None,
                      details: bool = False, max_time: float | None = None, estado: str | None = None,
                      keep_all: bool = False, synonyms: bool = True, resume: bool = False,
-                     compare: str | None = None) -> dict:
+                     compare: str | None = None, verify_emails: bool = False) -> dict:
         """Negocios y lugares por categoría o nombre cerca de un sitio, en una ciudad (area) o en un
         estado de México entero (estado). Si el giro es conocido se buscan también sus sinónimos y se
         quitan los resultados que no son del giro (keep_all=True los deja marcados con relevant=false).
@@ -4052,9 +4190,20 @@ class Scraper:
             tidy_place(p)
         if emails and places:
             await self._find_emails(places, use_cache)
-            out["emails_found"] = sum(1 for p in places if p.get("emails"))
             out["social_found"] = sum(1 for p in places if p.get("facebook") or p.get("instagram") or p.get("social"))
             out["whatsapp_found"] = sum(1 for p in places if p.get("whatsapp"))
+        if (emails or verify_emails) and any(p.get("emails") for p in places):
+            check = await self._check_email_domains(places, use_cache)
+            if check:
+                out["emails_invalid"] = check["invalid"]
+                if check.get("warning"):
+                    warnings.append(check["warning"])
+        if emails:
+            out["emails_found"] = sum(1 for p in places if p.get("emails"))
+        for p in places:
+            if p.get("emails"):
+                p["email_type"] = email_type(p["emails"][0])
+            p["contact_score"] = contact_score(p)
         if previous is not None:
             gone = compare_places(places, previous)
             out["compare"] = {"file": str(Path(compare).resolve()), "previous": len(previous),
@@ -4672,6 +4821,48 @@ class Scraper:
                     break
                 body["pageToken"] = token
         res["places"] = places[:limit]
+        return res
+
+    async def _check_email_domains(self, places: list[dict], use_cache: bool) -> dict | None:
+        """Comprueba en el DNS (registros MX, o A como respaldo) que el dominio de cada correo recibe
+        correo; los que no, pasan de emails a emails_invalid. No envía nada ni se conecta al servidor."""
+        try:
+            import dns.asyncresolver
+            import dns.exception
+            import dns.resolver
+        except ImportError:
+            return {"invalid": 0, "warning": "Sin dnspython no se revisó si los dominios de los correos existen "
+                                              "(python -m pip install dnspython)."}
+        resolver = dns.asyncresolver.Resolver()
+        resolver.lifetime = 6
+        sem = asyncio.Semaphore(10)
+
+        async def accepts(domain: str) -> bool | None:
+            key = "mx:" + domain
+            hit = self.cache.get(key) if use_cache else None
+            if hit is not None:
+                return hit["ok"]
+            async with sem:
+                ok = await _mail_domain_ok(resolver, domain, dns)
+            if ok is not None:
+                self.cache.set(key, {"ok": ok})
+            return ok
+
+        domains = sorted({e.rsplit("@", 1)[-1].lower() for p in places for e in p.get("emails") or [] if "@" in e})
+        verdict = dict(zip(domains, await asyncio.gather(*(accepts(d) for d in domains))))
+        invalid = 0
+        for p in places:
+            bad = [e for e in p.get("emails") or [] if verdict.get(e.rsplit("@", 1)[-1].lower()) is False]
+            if bad:
+                p["emails"] = [e for e in p["emails"] if e not in bad]
+                p["emails_invalid"] = bad
+                invalid += len(bad)
+                if not p["emails"]:
+                    del p["emails"]
+        unknown = sum(1 for v in verdict.values() if v is None)
+        res = {"invalid": invalid}
+        if unknown:
+            res["warning"] = f"No se pudo revisar el dominio de {unknown} correo(s) (el DNS no respondió); se dejaron."
         return res
 
     async def _find_emails(self, places: list[dict], use_cache: bool) -> None:

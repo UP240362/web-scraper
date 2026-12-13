@@ -52,3 +52,19 @@ def fake_dns(monkeypatch):
 
     monkeypatch.setattr(scraper.Scraper, "_resolve", resolve)
     return table
+
+
+@pytest.fixture(autouse=True)
+def fake_mail_dns(monkeypatch):
+    """Ningún test consulta registros MX reales: los dominios de esta tabla dicen si reciben correo
+    (True/False) o si el DNS no respondió (None); el resto reciben correo."""
+    table: dict[str, bool | None] = {}
+
+    async def fake(resolver, domain, dns):
+        return table.get(domain, True)
+
+    monkeypatch.setattr(scraper, "_mail_domain_ok", fake)
+    return table
+
+
+scraper.REAL_MAIL_DOMAIN_OK = scraper._mail_domain_ok     # para probar la función real con un resolver falso

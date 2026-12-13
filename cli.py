@@ -261,7 +261,11 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--max-time", type=float, default=None,
                     help="Con gmaps/todas: segundos máximos para Google Maps (1200 por defecto; 2400 con --estado)")
     pl.add_argument("--emails", action="store_true",
-                    help="Visita la web de cada negocio (y hasta 3 páginas de contacto) para buscar correos publicados")
+                    help="Visita la web de cada negocio (y hasta 3 páginas de contacto) para buscar correos, redes "
+                         "sociales y WhatsApp; revisa que el dominio de cada correo reciba correo")
+    pl.add_argument("--verify-emails", action="store_true",
+                    help="Sin visitar webs: solo revisa en el DNS que los correos que ya trae la lista tengan un "
+                         "dominio que recibe correo")
     pl.add_argument("--out", type=_out_file, action="append", default=None,
                     help="Guarda los lugares en .csv, .jsonl, .xlsx (Excel) o .html (mapa); repetible")
     pl.add_argument("--compare", type=_prev_file, default=None,
@@ -321,7 +325,7 @@ async def run(args) -> dict:
                 radius_m=args.radius, bbox=args.bbox, tags=args.tag, emails=args.emails,
                 use_cache=not args.no_cache, area=args.area, details=args.details, max_time=args.max_time,
                 estado=args.estado, keep_all=args.keep_all, synonyms=not args.no_synonyms,
-                resume=args.resume, compare=args.compare,
+                resume=args.resume, compare=args.compare, verify_emails=args.verify_emails,
             )
             if res.get("success") and args.out:
                 where = res.get("estado") or res.get("area") or res.get("near") or ""

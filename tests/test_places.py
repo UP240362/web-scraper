@@ -743,7 +743,7 @@ def test_write_xlsx_and_map(tmp_path):
         assert "xl/styles.xml" in z.namelist()
     ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     texts = [t.text for t in sheet.iter("{%s}t" % ns["m"])]
-    assert texts[:3] == ["position", "name", "category"] and '=HYPERLINK("x")' in texts and evil in texts
+    assert texts[:3] == ["position", "name", "contact_score"] and '=HYPERLINK("x")' in texts and evil in texts
     assert sheet.find("m:autoFilter", ns) is not None
     nums = [v.text for v in sheet.iter("{%s}v" % ns["m"])]
     assert "21.8" in nums                                   # números como números
@@ -870,3 +870,112 @@ def test_social_ignores_template_and_post_links():
     assert scraper.extract_social(h, "https://a.mx") == {
         "youtube": "https://youtube.com/@Canal", "instagram": "https://instagram.com/desp.x",
         "linkedin": "https://linkedin.com/company/acme", "facebook": "https://facebook.com/pages/Facto-et-Jure/145"}
+
+
+# ---------------------------------------------------------------- unión más fina, correos y completitud
+
+def test_notary_number_and_address_key():
+    assert scraper.notary_number("Notaría Pública No. 2 Lic. Jorge") == "notaria 2"
+    assert scraper.notary_number("NOTARIA PUBLICA NUMERO 58") == "notaria 58"
+    assert scraper.notary_number("NOTARIO PUBLICO NO 53") == "notaria 53"
+    assert scraper.notary_number("Correduría Pública #12") == "correduria 12"
+    assert scraper.notary_number("Despacho 3 hermanos") is None
+    assert scraper.address_key("Av. Francisco I. Madero 522, Col. Centro") == (frozenset({"francisco", "madero"}), "522")
+    assert scraper.address_key("Calle 67 105, Col. Del Trabajo")[1] == "105"
+    assert scraper.address_key("Nieto 225-interior 29")[1] == "225"
+    assert scraper.address_key("Avenida Alameda 231 int. 3, Col. La Estación")[1] == "231"
+    assert scraper.address_key("Calle Morelos, Col. Centro") is None
+    assert scraper.in_building("Nieto 225-interior 29") and not scraper.in_building("Sierra Fría 427")
+    assert scraper._tok_like("enlace", "enlaces") and scraper._tok_like("conteras", "contreras")
+    assert not scraper._tok_like("perez", "lopez") and not scraper._tok_like("ab", "abc")
+
+
+def test_merge_by_notary_address_and_typos():
+    g = [{"name": "Notaría Pública 58", "lat": 21.880, "lon": -102.290, "id": "gmaps:1",
+          "address": "Prol. Gral. Ignacio Zaragoza 319"},
+         {"name": "Notaría No. 3", "lat": 21.885, "lon": -102.295, "id": "gmaps:2", "address": "Héroes 102"},
+         {"name": "Delgado Gutierrez Abogados", "lat": 21.870, "lon": -102.280, "id": "gmaps:3",
+          "address": "Sierra Fría 427"},
+         {"name": "Enlace legal servicios jurídicos", "lat": 21.860, "lon": -102.270, "id": "gmaps:4"},
+         {"name": "Global Consultores", "lat": 21.850, "lon": -102.260, "id": "gmaps:5",
+          "address": "Av. Alameda 231-Interior 3"},
+         {"name": "Rangel Abogados", "lat": 21.840, "lon": -102.250, "id": "gmaps:6",
+          "address": "Poder Legislativo 108-interior 2"}]
+    d = [{"name": "NOTARIA NUMERO 58", "lat": 21.8803, "lon": -102.2903, "id": "denue:1",
+          "address": "Prolongacion General Ignacio Zaragoza 319, Col. Centro"},
+         {"name": "CORREDURIA PUBLICA NUMERO 3", "lat": 21.8850, "lon": -102.2951, "id": "denue:2"},
+         {"name": "NOTARIA PUBLICA NUMERO 3", "lat": 21.8851, "lon": -102.2950, "id": "denue:3"},
+         {"name": "ABOGADOS", "lat": 21.8701, "lon": -102.2801, "id": "denue:4", "address": "Calle Sierra Fria 427"},
+         {"name": "ENLACES LEGA SERVICIOS JURIDICOS", "lat": 21.8601, "lon": -102.2701, "id": "denue:5"},
+         # edificio de oficinas: dos despachos en Alameda 231, ninguno se une por la dirección
+         {"name": "DESPACHO JURIDICO", "lat": 21.8500, "lon": -102.2600, "id": "denue:6",
+          "address": "Avenida Alameda 231 int. 1"},
+         {"name": "MUÑOZ ASESORES", "lat": 21.8500, "lon": -102.2600, "id": "denue:7", "address": "Avenida Alameda 231"},
+         # un solo despacho en esa dirección, pero es un interior: con nombre genérico no basta
+         {"name": "DESPACHO JURIDICO", "lat": 21.8400, "lon": -102.2500, "id": "denue:8",
+          "address": "Calle Poder Legislativo 108 int. 2"}]
+    m = scraper.merge_places([("gmaps", g), ("denue", d)])
+    by = {q["name"]: q for q in m}
+    assert by["Notaría Pública 58"]["ids"] == ["gmaps:1", "denue:1"]
+    assert by["Notaría No. 3"]["ids"] == ["gmaps:2", "denue:3"]                 # no la correduría
+    assert by["Delgado Gutierrez Abogados"]["ids"] == ["gmaps:3", "denue:4"]
+    assert by["Enlace legal servicios jurídicos"]["ids"] == ["gmaps:4", "denue:5"]
+    assert by["Global Consultores"]["ids"] == ["gmaps:5"] and by["Rangel Abogados"]["ids"] == ["gmaps:6"]
+    assert len(m) == 10
+    # dos notarías distintas muy juntas nunca se unen, aunque compartan teléfono
+    a = {"name": "Notaría 4", "lat": 21.88, "lon": -102.29, "phone": "4491112233"}
+    assert not scraper.same_place(a, {**a, "name": "Notaría 5"})
+
+
+def test_email_type_and_contact_score():
+    assert scraper.email_type("contacto@despacho.mx") == "genérico"
+    assert scraper.email_type("Informacion.Ags@despacho.mx") == "genérico"
+    assert scraper.email_type("juan.perez@gmail.com") == "personal"
+    assert scraper.email_type("jperez@despacho.mx") == "empresa"
+    assert scraper.contact_score({}) == 0
+    assert scraper.contact_score({"phone": "1", "whatsapp": "+52", "emails": ["a@b.mx"], "website": "https://x.mx",
+                                  "instagram": "https://instagram.com/x"}) == 5
+
+
+@respx.mock
+async def test_places_checks_email_domains(fake_mail_dns):
+    fake_mail_dns.update({"cercano.mx": False})            # dominio que no existe / no recibe correo
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=GEO)
+    respx.post(OVERPASS).respond(200, json=ELEMENTS, headers=JSON)
+    async with Scraper(cache_ttl=0) as s:
+        plain = await s.places("cafe", near="Aguascalientes")
+        res = await s.places("cafe", near="Aguascalientes", verify_emails=True)
+    assert next(p for p in plain["places"] if p["name"] == "Café Cercano")["emails"] == ["hola@cercano.mx"]
+    cercano = next(p for p in res["places"] if p["name"] == "Café Cercano")
+    assert "emails" not in cercano and cercano["emails_invalid"] == ["hola@cercano.mx"]
+    assert res["emails_invalid"] == 1 and cercano["contact_score"] >= 0
+    fake_mail_dns["cercano.mx"] = None                     # el DNS no respondió: el correo se queda
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("cafe", near="Aguascalientes", verify_emails=True)
+    cercano = next(p for p in res["places"] if p["name"] == "Café Cercano")
+    assert cercano["emails"] == ["hola@cercano.mx"] and cercano["email_type"] == "genérico"
+    assert "no respondió" in res["warning"]
+
+
+async def test_mail_domain_ok_with_dnspython():
+    import dns.exception
+    import dns.resolver
+
+    class R:
+        def __init__(self, answers):
+            self.answers = answers
+
+        async def resolve(self, domain, rtype):
+            a = self.answers.get((domain, rtype))
+            if isinstance(a, type) and issubclass(a, Exception):
+                raise a
+            return a
+
+    mx = [type("MX", (), {"exchange": "mx.ejemplo.mx."})()]
+    null_mx = [type("MX", (), {"exchange": "."})()]
+    real = scraper.REAL_MAIL_DOMAIN_OK                    # sin el parche de conftest
+    assert await real(R({("a.mx", "MX"): mx}), "a.mx", dns) is True
+    assert await real(R({("b.mx", "MX"): null_mx}), "b.mx", dns) is False
+    assert await real(R({("c.mx", "MX"): dns.resolver.NXDOMAIN}), "c.mx", dns) is False
+    assert await real(R({("d.mx", "MX"): dns.resolver.NoAnswer, ("d.mx", "A"): ["1.2.3.4"]}), "d.mx", dns) is True
+    assert await real(R({("e.mx", "MX"): dns.exception.Timeout}), "e.mx", dns) is None
