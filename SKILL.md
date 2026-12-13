@@ -290,19 +290,25 @@ es su página de Facebook o Instagram, va en la columna `facebook`/`instagram` y
 Cada lugar trae `contact_score` (0 a 5: cuántas vías de contacto tiene entre teléfono, WhatsApp,
 correo, web y redes) para ordenar a quién contactar primero, y si tiene correo, `email_type`:
 `genérico` (info@, contacto@…), `personal` (cuenta de una persona en Gmail, Hotmail…) o `empresa`.
+Para abogados, dentistas, médicos, contadores y psicólogos se añade `specialty` (p. ej. `penal`,
+`familiar`, `laboral`; `ortodoncia`, `implantes`), leída del nombre y la categoría y, con
+`--emails`, también del texto de su web. Con `--emails` cada lugar con web trae `website_status`:
+`ok`, `no responde`, `error 404`, `a la venta` (dominio estacionado o vencido) o
+`redirige a otro sitio: host`; la respuesta resume los conteos en `websites`.
 
 | Bandera | Por defecto | Para qué |
 |---|---|---|
 | `--near "lugar"` | — | Dónde buscar: ciudad, colonia o dirección. Obligatorio con OpenStreetMap salvo que uses `--bbox` |
 | `--radius` | 5km | Radio alrededor de `--near`: `800`, `800m`, `2km` (máximo 50km) |
 | `--area "ciudad"` | — | Toda una ciudad o colonia: busca en su rectángulo completo (según OpenStreetMap). No se combina con `--near`, `--radius` ni `--bbox` |
-| `--estado "nombre"` | — | Un estado de México entero ("Aguascalientes", "Nuevo León", "CDMX"). El DENUE se consulta por actividad en todo el estado y Google Maps zona por zona dentro de su contorno; lo que cae en estados vecinos se descarta. No se combina con `--area`, `--near`, `--radius` ni `--bbox` |
+| `--estado "nombre"` | — | Un estado de México entero ("Aguascalientes", "Nuevo León", "CDMX"). El DENUE se consulta por actividad en todo el estado y Google Maps zona por zona dentro de su contorno; lo que cae en estados vecinos se descarta. No se combina con `--area`, `--near`, `--radius` ni `--bbox`. Repetible (`--estado Aguascalientes --estado Zacatecas`): se buscan uno tras otro y la respuesta trae `estados` y `by_state`; si Google bloquea, se detiene ahí |
+| `--municipio "nombre"` | — | Con un `--estado`: solo ese municipio o alcaldía, según su contorno en OpenStreetMap (repetible). Responde `municipios` |
 | `--bbox` | — | Rectángulo `minLat,minLon,maxLat,maxLon` en lugar de `--near`/`--radius` |
 | `--tag clave=valor` | — | Categoría exacta de OpenStreetMap (repetible), p. ej. `amenity=dentist`, `shop=car_repair` |
 | `--limit N` | 20 | Máximo de lugares (OSM hasta 200, Google API hasta 60, DENUE y `todas` hasta 10000, `gmaps` hasta 5000) |
 | `--emails` | no | Visita la web de cada negocio (y hasta 3 páginas de contacto del mismo sitio) y añade los correos publicados, sus redes (`facebook`, `instagram`; TikTok, X, LinkedIn y YouTube en `social`) y su `whatsapp` (de los enlaces wa.me); respeta robots.txt, sin navegador. Además revisa en el DNS que el dominio de cada correo reciba correo (registros MX; no envía nada): los que no, pasan a `emails_invalid` (suelen ser errores de dedo como `hotmail.fom`). Responde `emails_found`, `emails_invalid`, `social_found` y `whatsapp_found` |
 | `--verify-emails` | no | Solo la revisión de dominios de correo, sin visitar webs (útil con los correos que ya trae el DENUE) |
-| `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel), `.jsonl`, `.xlsx` (Excel con encabezado fijo y filtros) o `.html` (mapa con un punto por negocio, color según la fuente y ficha al hacer clic; necesita internet para verse). Repetible: `--out lista.xlsx --out mapa.html`. Responde `saved_to` |
+| `--out archivo` | — | Guarda la lista en `.csv` (se abre en Excel), `.jsonl`, `.xlsx` (Excel con encabezado fijo y filtros), `.html` (mapa con un punto por negocio, color según la fuente y ficha al hacer clic; necesita internet para verse) o `.vcf` (una tarjeta de contacto por negocio, para importar en el celular o un CRM). Repetible: `--out lista.xlsx --out mapa.html`. Responde `saved_to` |
 | `--compare anterior.csv` | — | Compara con una lista guardada antes con `--out` (.csv o .jsonl): cada lugar trae `change` (`nuevo` o `sin cambio`), `compare` resume los conteos y `gone` lista los que ya no aparecen (en los archivos van al final con `change: "ya no aparece"`) |
 | `--resume` | no | Continúa un recorrido de Google Maps que se cortó por el tope de tiempo o por un bloqueo, sin repetir las zonas ya leídas (se guarda una semana) |
 | `--provider` | auto | `osm`, `denue`, `google`, `gmaps` (Google Maps con navegador) o `todas` |

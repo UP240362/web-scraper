@@ -1337,13 +1337,14 @@ OVERPASS_TIMEOUT = 60           # segundos que se le dan al servidor para la con
 GOOGLE_PLACES_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
 OSM_ATTRIBUTION = "© Colaboradores de OpenStreetMap, datos bajo licencia ODbL (openstreetmap.org/copyright)"
 # Las políticas de uso de Nominatim y Overpass piden un User-Agent que identifique a la aplicación
-TOOL_USER_AGENT = "web-scraper/0.12 (+https://github.com/UP240362/web-scraper)"
+TOOL_USER_AGENT = "web-scraper/0.13 (+https://github.com/UP240362/web-scraper)"
 GOOGLE_FIELDS = ("id", "displayName", "formattedAddress", "location", "types", "primaryTypeDisplayName",
                  "nationalPhoneNumber", "internationalPhoneNumber", "websiteUri", "rating",
                  "userRatingCount", "regularOpeningHours.weekdayDescriptions", "googleMapsUri",
                  "businessStatus")
 PLACES_CSV_COLUMNS = ("position", "name", "contact_score", "category", "address", "colonia", "cp", "municipio",
-                      "phone", "phone_e164", "whatsapp", "website", "emails", "email_type", "emails_invalid",
+                      "specialty", "phone", "phone_e164", "whatsapp", "website", "website_status", "emails",
+                      "email_type", "emails_invalid",
                       "facebook", "instagram", "social",
                       "opening_hours", "rating", "reviews", "lat", "lon", "distance_m", "maps_url",
                       "status", "legal_name", "scian", "sources", "relevant", "change", "id")
@@ -2332,6 +2333,91 @@ def email_type(email: str) -> str:
     return "personal" if domain in _FREE_MAIL else "empresa"
 
 
+# Especialidades por giro: etiqueta -> raíces que la delatan en el nombre, la categoría o la web
+# (una raíz que termina en espacio tiene que ser la palabra completa: «fiscal » no es «fiscalía»).
+SPECIALTIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "abogados": (
+        ("penal", ("penal", "penalista", "criminal", "delitos", "juicios orales")),
+        ("familiar", ("familiar", "divorcio", "pension alimenticia", "custodia", "patria potestad")),
+        ("laboral", ("laboral", "laborista", "despido", "imss", "seguridad social")),
+        ("fiscal", ("fiscal ", "fiscales ", "fiscalista", "tributari", "impuestos")),
+        ("mercantil", ("mercantil", "cobranza", "pagare")),
+        ("civil", ("civil", "arrendamiento", "sucesion", "testamento", "intestado", "juicio sucesorio")),
+        ("amparo", ("amparo", "constitucional")),
+        ("migratorio", ("migratori", "migracion", "visas", "inmigracion")),
+        ("agrario", ("agrari", "ejidal", "ejido")),
+        ("administrativo", ("administrativo", "contencioso administrativo")),
+        ("corporativo", ("derecho corporativo", "corporativo empresarial", "empresarial", "societari")),
+        ("inmobiliario", ("inmobiliari", "bienes raices", "escrituracion")),
+        ("propiedad intelectual", ("propiedad intelectual", "marcas", "patentes", "derechos de autor"))),
+    "dentistas": (
+        ("ortodoncia", ("ortodonci", "brackets", "alineadores")),
+        ("endodoncia", ("endodonci", "tratamiento de conductos")),
+        ("implantes", ("implante", "implantologi")),
+        ("odontopediatría", ("odontopediatr", "dentista infantil", "odontologia infantil")),
+        ("periodoncia", ("periodonci",)),
+        ("estética dental", ("blanqueamiento", "carillas", "diseno de sonrisa", "estetica dental")),
+        ("cirugía maxilofacial", ("maxilofacial",))),
+    "médicos": (
+        ("pediatría", ("pediatr",)), ("ginecología", ("ginecolog", "obstetri")),
+        ("medicina general", ("medicina general", "medico general")), ("cardiología", ("cardiolog",)),
+        ("dermatología", ("dermatolog",)), ("traumatología", ("traumatolog", "ortopedi")),
+        ("oftalmología", ("oftalmolog",)), ("otorrinolaringología", ("otorrino",)),
+        ("psiquiatría", ("psiquiatr",)), ("urología", ("urolog",)), ("neurología", ("neurolog",)),
+        ("gastroenterología", ("gastroenterolog",)), ("medicina interna", ("medicina interna", "internista")),
+        ("nutrición", ("nutriolog", "nutricion")), ("cirugía general", ("cirugia general", "cirujano general")),
+        ("endocrinología", ("endocrinolog",)), ("oncología", ("oncolog",))),
+    "contadores": (
+        ("fiscal", ("fiscal ", "fiscales ", "impuestos", "declaraciones")), ("auditoría", ("auditor",)),
+        ("nóminas", ("nomina",)), ("contabilidad electrónica", ("contabilidad electronica", "facturacion"))),
+    "psicólogos": (
+        ("infantil", ("infantil", "ninos", "adolescente")), ("pareja", ("pareja", "terapia familiar")),
+        ("clínica", ("clinica", "ansiedad", "depresion")), ("neuropsicología", ("neuropsicolog",)),
+        ("tanatología", ("tanatolog", "duelo"))),
+}
+
+
+def find_specialties(text: str, topic_name: str | None) -> list[str]:
+    """Especialidades del giro que aparecen en un texto (nombre, categoría o página web)."""
+    table = SPECIALTIES.get(topic_name or "")
+    if not table or not text:
+        return []
+    f = " " + " ".join(re.findall(r"[a-z0-9]+", _fold(text))) + " "
+    return [label for label, roots in table if any(f" {r}" in f for r in roots)]
+
+
+_PARKED = ("domain is for sale", "domain may be for sale", "this domain is available", "buy this domain",
+           "dominio esta a la venta", "este dominio esta en venta", "dominio en venta", "hugedomains",
+           "sedoparking", "parkingcrew", "afternic", "bodis com", "domain has expired", "dominio ha expirado",
+           "dominio ha caducado", "this domain has been registered", "domain name is parked", "parked free")
+
+
+def _site_domain(host: str) -> str:
+    """Dominio registrable aproximado: «www.despacho.com.mx» -> «despacho.com.mx»."""
+    parts = (host or "").lower().removeprefix("www.").split(".")
+    if len(parts) >= 3 and parts[-2] in ("com", "org", "net", "gob", "edu", "co", "gov", "ac"):
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def website_status(url: str, final_url: str | None, status: int | None, text: str | None,
+                   error: str | None) -> str:
+    """"ok", "no responde", "error 404", "a la venta" (dominio estacionado o vencido) o
+    "redirige a otro sitio: host"."""
+    if error and not status:
+        return "no responde"
+    if status and status >= 400:
+        return f"error {status}"
+    f = " ".join(re.findall(r"[a-z0-9]+", _fold((text or "")[:200_000])))
+    if any(m in f for m in _PARKED):
+        return "a la venta"
+    a, b = _host(url), _host(final_url or url)
+    da, db = _site_domain(a), _site_domain(b)
+    if a and b and da != db and da.split(".")[0] != db.split(".")[0]:      # .mx -> .com.mx es el mismo
+        return "redirige a otro sitio: " + b.removeprefix("www.")
+    return "ok"
+
+
 def contact_score(p: dict) -> int:
     """0 a 5: cuántas vías de contacto tiene (teléfono, WhatsApp, correo, web, redes)."""
     return sum((bool(p.get("phone") or p.get("phone_e164")), bool(p.get("whatsapp")), bool(p.get("emails")),
@@ -2678,18 +2764,71 @@ def _write_map(places: list[dict], path: Path, title: str, provider: str | None)
     path.write_text(head.replace("__TITLE__", _esc(title)) + blob + tail, encoding="utf-8")
 
 
-PLACES_OUT_EXTS = (".csv", ".jsonl", ".xlsx", ".html")
+PLACES_OUT_EXTS = (".csv", ".jsonl", ".xlsx", ".html", ".vcf")
+
+
+def _vcard_text(v) -> str:
+    v = "; ".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
+    v = re.sub(r"[\r\n]+", " ", v)
+    return v.replace("\\", "\\\\").replace(",", "\\,").replace(";", "\\;")
+
+
+def _vcard_fold(line: str) -> str:
+    """Corta en líneas de 75 octetos como pide el estándar (sin partir caracteres UTF-8)."""
+    out, cur, size = [], "", 0
+    for ch in line:
+        n = len(ch.encode("utf-8"))
+        if size + n > 75:
+            out.append(cur)
+            cur, size = " ", 1
+        cur += ch
+        size += n
+    out.append(cur)
+    return "\r\n".join(out)
+
+
+def _write_vcf(places: list[dict], path: Path) -> None:
+    """Una tarjeta vCard 3.0 por negocio, para importar en los contactos del celular o de un CRM."""
+    cards = []
+    for p in places:
+        if p.get("change") == "ya no aparece" or not p.get("name"):
+            continue
+        lines = ["BEGIN:VCARD", "VERSION:3.0", "FN:" + _vcard_text(p["name"]), "ORG:" + _vcard_text(p["name"])]
+        tel = p.get("phone_e164") or p.get("phone")
+        if tel:
+            lines.append("TEL;TYPE=WORK,VOICE:" + _vcard_text(tel))
+        if p.get("whatsapp") and p["whatsapp"] != tel:
+            lines.append("TEL;TYPE=CELL:" + _vcard_text(p["whatsapp"]))
+        for e in p.get("emails") or []:
+            lines.append("EMAIL;TYPE=INTERNET,WORK:" + _vcard_text(e))
+        for u in [p.get("website"), p.get("facebook"), p.get("instagram"), *(p.get("social") or [])]:
+            if u:
+                lines.append("URL:" + _vcard_text(u))
+        if p.get("address"):
+            lines.append("ADR;TYPE=WORK:;;" + ";".join(_vcard_text(p.get(k) or "") for k in ("address", "municipio"))
+                         + ";;" + _vcard_text(p.get("cp") or "") + ";")
+        if p.get("lat") is not None and p.get("lon") is not None:
+            lines.append(f"GEO:{p['lat']};{p['lon']}")
+        note = " · ".join(x for x in (p.get("category"), ", ".join(p.get("specialty") or []),
+                                       "Fuente: " + ", ".join(p.get("sources") or []) if p.get("sources") else "")
+                          if x)
+        if note:
+            lines.append("NOTE:" + _vcard_text(note))
+        lines.append("END:VCARD")
+        cards.append("\r\n".join(_vcard_fold(x) for x in lines))
+    path.write_text("\r\n".join(cards) + ("\r\n" if cards else ""), encoding="utf-8", newline="")
 
 
 def write_places_file(places: list[dict], path: str, title: str = "Lugares", provider: str | None = None) -> str:
-    """Guarda los lugares en .csv (UTF-8 con BOM, para Excel), .jsonl, .xlsx (Excel) o .html (mapa).
+    """Guarda los lugares en .csv (UTF-8 con BOM, para Excel), .jsonl, .xlsx (Excel), .html (mapa) o
+    .vcf (contactos).
     Devuelve la ruta absoluta."""
     import csv
 
     p = Path(path)
     ext = p.suffix.lower()
     if ext not in PLACES_OUT_EXTS:
-        raise ValueError("--out debe terminar en .csv, .jsonl, .xlsx o .html")
+        raise ValueError("--out debe terminar en .csv, .jsonl, .xlsx, .html o .vcf")
     p.parent.mkdir(parents=True, exist_ok=True)
     columns = tuple(c for c in PLACES_CSV_COLUMNS
                     if c not in ("relevant", "change") or any(c in pl for pl in places))
@@ -2701,6 +2840,8 @@ def write_places_file(places: list[dict], path: str, title: str = "Lugares", pro
         _write_xlsx(places, p, columns)
     elif ext == ".html":
         _write_map(places, p, title, provider)
+    elif ext == ".vcf":
+        _write_vcf(places, p)
     else:
         with p.open("w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
@@ -3990,14 +4131,26 @@ class Scraper:
                      emails: bool = False, use_cache: bool = True, area: str | None = None,
                      details: bool = False, max_time: float | None = None, estado: str | None = None,
                      keep_all: bool = False, synonyms: bool = True, resume: bool = False,
-                     compare: str | None = None, verify_emails: bool = False) -> dict:
+                     compare: str | None = None, verify_emails: bool = False,
+                     municipio: str | list[str] | None = None) -> dict:
         """Negocios y lugares por categoría o nombre cerca de un sitio, en una ciudad (area) o en un
         estado de México entero (estado). Si el giro es conocido se buscan también sus sinónimos y se
         quitan los resultados que no son del giro (keep_all=True los deja marcados con relevant=false).
         Con emails=True visita la web de cada uno para buscar correos, redes sociales y WhatsApp.
         resume=True continúa un recorrido de Google Maps que se cortó; compare=archivo marca los
-        nuevos frente a una lista guardada antes y devuelve los que ya no aparecen.
+        nuevos frente a una lista guardada antes y devuelve los que ya no aparecen. estado puede ser una
+        lista (se busca uno tras otro) y municipio limita el estado a uno o varios municipios.
         Nunca lanza excepciones."""
+        estados = [e for e in (" ".join(x.split()) for x in ([estado] if isinstance(estado, str) else estado or [])) if e]
+        municipios = [m for m in (" ".join(x.split()) for x in ([municipio] if isinstance(municipio, str)
+                                                                  else municipio or [])) if m]
+        if len(estados) > 1:
+            if municipios:
+                return {"success": False, "query": query,
+                        "error": "--municipio va con un solo --estado (el estado al que pertenecen)."}
+            return await self._places_states(query, estados, limit, provider, tags, emails, use_cache, details,
+                                             max_time, keep_all, synonyms, resume, compare, verify_emails)
+        estado = estados[0] if estados else None
         query = " ".join((query or "").split())
         near = " ".join((near or "").split()) or None
         area = " ".join((area or "").split()) or None
@@ -4058,6 +4211,34 @@ class Scraper:
             elif prov != "denue":
                 out["error"] = f"No encontré el contorno de «{state[1]}» en OpenStreetMap; usa --area o --bbox."
                 return out
+        mun_names: set[str] = set()
+        if municipios:
+            if not state:
+                out["error"] = "--municipio necesita --estado (p. ej. --estado Aguascalientes --municipio \"Jesús María\")."
+                return out
+            polys, boxes, names = [], [], []
+            for m in municipios:
+                geo = None
+                try:
+                    for q in (f"Municipio de {m}, {state[1]}, México", f"{m}, {state[1]}, México"):
+                        geo = await self.geocode(q, use_cache, municipio=True)
+                        if geo and _fold(state[1].split()[0]) in _fold(geo.get("name") or ""):
+                            break
+                        geo = None
+                except httpx.HTTPError as e:
+                    out["error"] = f"No se pudo ubicar el municipio «{m}»: {type(e).__name__}: {e}"
+                    return out
+                if not geo or not geo.get("bbox"):
+                    out["error"] = (f"No encontré el municipio «{m}» en {state[1]} en OpenStreetMap; revisa el "
+                                    "nombre (p. ej. \"Jesús María\") o usa --area.")
+                    return out
+                polys += _polygons(geo["polygon"])
+                boxes.append(geo["bbox"])
+                names.append(geo["short_name"])
+            polygon = {"type": "MultiPolygon", "coordinates": polys}
+            box = (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+            mun_names = {_fold(n) for n in names}
+            out["municipios"] = names
         if area:          # la ciudad o colonia entera: su rectángulo según OpenStreetMap
             try:
                 geo = await self.geocode(area, use_cache)
@@ -4144,7 +4325,10 @@ class Scraper:
             return out
 
         found = res.get("places", [])
-        if polygon:          # el rectángulo del estado incluye pedazos de los vecinos (el DENUE ya viene por estado)
+        if mun_names:        # el DENUE trae el estado entero: se queda lo de esos municipios
+            found = [p for p in found if in_polygon(p["lat"], p["lon"], polygon)
+                     or _fold(p.get("municipio") or "") in mun_names]
+        elif polygon:        # el rectángulo del estado incluye pedazos de los vecinos (el DENUE ya viene por estado)
             found = [p for p in found if "denue" in (p.get("sources") or [res.get("provider", prov)])
                      or in_polygon(p["lat"], p["lon"], polygon)]
         if topic:
@@ -4188,8 +4372,78 @@ class Scraper:
                             "de OSM (--tag amenity=...).")
         for p in places:
             tidy_place(p)
+        topic_name = topic["name"] if topic else None
+        for p in places:
+            spec = find_specialties(" ".join([p.get("name") or "", p.get("category") or "", p.get("legal_name") or "",
+                                              *(p.get("other_names") or [])]), topic_name)
+            if spec:
+                p["specialty"] = spec
+        await self._enrich_places(out, places, warnings, emails, verify_emails, use_cache, topic_name,
+                                  previous, compare, res.get("sources") or [out.get("provider")],
+                                  bool(res.get("partial") or res.get("blocked") or len(found) > limit))
+        return out
+
+    async def _places_states(self, query, estados, limit, provider, tags, emails, use_cache, details, max_time,
+                             keep_all, synonyms, resume, compare, verify_emails) -> dict:
+        """--estado repetido: un estado tras otro con las mismas opciones; la lista final los junta."""
+        out: dict = {"success": False, "query": query}
+        previous = None
+        if compare:
+            try:
+                previous = load_places_file(compare)
+            except (OSError, ValueError) as e:
+                out["error"] = f"No se pudo leer la lista anterior {compare}: {e}"
+                return out
+        parts, warnings, done = [], [], []
+        for i, e in enumerate(estados):
+            o = await self.places(query, limit=limit, provider=provider, tags=tags, use_cache=use_cache,
+                                  details=details, max_time=max_time, estado=e, keep_all=keep_all,
+                                  synonyms=synonyms, resume=resume)
+            if not o.get("success"):
+                out["error"] = f"{e}: {o.get('error')}"
+                return out
+            parts.append(o)
+            done.append(o["estado"])
+            if o.get("warning"):
+                warnings.append(f"{o['estado']}: {o['warning']}")
+            if o.get("blocked"):
+                left = estados[i + 1:]
+                if left:
+                    warnings.append("Google Maps bloqueó la búsqueda: no se buscó en " + ", ".join(left)
+                                    + ". Espera y repite con --resume.")
+                break
+        places = [p for o in parts for p in o["places"]]
+        for i, p in enumerate(places, 1):
+            p["position"] = i
+        out["estados"] = done
+        out["by_state"] = {o["estado"]: o["results_total"] for o in parts}
+        for k in ("provider", "topic", "attribution"):
+            if parts[0].get(k):
+                out[k] = parts[0][k]
+        sources = list(dict.fromkeys(x for o in parts for x in o.get("sources") or []))
+        if sources:
+            out["sources"] = sources
+        if any(o.get("searches") for o in parts):
+            out["searches"] = sum(o.get("searches") or 0 for o in parts)
+        if any(o.get("partial") for o in parts) or len(done) < len(estados):
+            out["partial"] = True
+        if any(o.get("blocked") for o in parts):
+            out["blocked"] = next(o["blocked"] for o in parts if o.get("blocked"))
+        await self._enrich_places(out, places, warnings, emails, verify_emails, use_cache,
+                                  next((t["name"] for t in PLACE_TOPICS if t["name"] == out.get("topic")), None),
+                                  previous, compare, sources or [out.get("provider")], bool(out.get("partial")))
+        return out
+
+    async def _enrich_places(self, out: dict, places: list[dict], warnings: list[str], emails: bool,
+                             verify_emails: bool, use_cache: bool, topic_name: str | None, previous: list | None,
+                             compare: str | None, used_sources: list[str], incomplete: bool) -> None:
+        """Correos y redes (emails), revisión de dominios de correo, calificación de contacto y
+        comparación con una lista anterior. Completa out (success, results_total, places, warning)."""
         if emails and places:
-            await self._find_emails(places, use_cache)
+            await self._find_emails(places, use_cache, topic_name)
+            webs = Counter(p["website_status"].split(":")[0] for p in places if p.get("website_status"))
+            if webs:
+                out["websites"] = dict(webs)
             out["social_found"] = sum(1 for p in places if p.get("facebook") or p.get("instagram") or p.get("social"))
             out["whatsapp_found"] = sum(1 for p in places if p.get("whatsapp"))
         if (emails or verify_emails) and any(p.get("emails") for p in places):
@@ -4211,19 +4465,18 @@ class Scraper:
                               "unchanged": sum(1 for p in places if p["change"] == "sin cambio"),
                               "gone": len(gone)}
             out["gone"] = gone
-            used = set(res.get("sources") or [out.get("provider")])
+            used = set(used_sources)
             missing = sorted({x for q in previous for x in (q.get("sources") or [])} - used)
             if missing:
                 warnings.append("La lista anterior traía fuentes que esta búsqueda no usó (" + ", ".join(missing)
                                 + "): sus lugares salen como «ya no aparece» aunque sigan existiendo.")
-            if res.get("partial") or res.get("blocked") or len(found) > limit:
+            if incomplete:
                 warnings.append("La búsqueda quedó incompleta o recortada por --limit: algunos «ya no aparece» "
                                 "pueden seguir existiendo.")
         out.update(success=True, results_total=len(places))
         if warnings:
             out["warning"] = " ".join(warnings)
         out["places"] = places
-        return out
 
     def _tool_client(self, timeout: float | None = None) -> httpx.AsyncClient:
         """Cliente para servicios que configura el usuario (Nominatim, Overpass, Google): no pasa por
@@ -4232,17 +4485,22 @@ class Scraper:
                                  headers={"User-Agent": TOOL_USER_AGENT,
                                           "Accept-Language": self.headers["Accept-Language"]})
 
-    async def geocode(self, place: str, use_cache: bool = True, state: bool = False) -> dict | None:
+    async def geocode(self, place: str, use_cache: bool = True, state: bool = False,
+                      municipio: bool = False) -> dict | None:
         """Coordenadas de un lugar con Nominatim (OpenStreetMap): {lat, lon, name, bbox} o None.
-        Con state=True busca solo estados y añade su contorno simplificado (polygon, GeoJSON)."""
+        Con state=True busca solo estados y con municipio=True solo límites municipales (o alcaldías);
+        en los dos casos añade su contorno simplificado (polygon, GeoJSON)."""
         endpoint = os.environ.get("SCRAPER_NOMINATIM_URL", "").strip() or NOMINATIM_ENDPOINT
-        key = "geocode2:" + json.dumps([endpoint, place, self.headers["Accept-Language"]] + (["state"] if state else []))
+        kind = ["state"] if state else ["municipio"] if municipio else []
+        key = "geocode2:" + json.dumps([endpoint, place, self.headers["Accept-Language"]] + kind)
         if use_cache and (hit := self.cache.get(key)) is not None:
             return hit.get("result")
         lang, _ = _primary_lang(self.headers["Accept-Language"])
         params = {"q": place, "format": "jsonv2", "limit": 1}
         if state:
             params.update(featureType="state", polygon_geojson=1, polygon_threshold=0.003)
+        elif municipio:
+            params.update(limit=5, polygon_geojson=1, polygon_threshold=0.001)
         if lang:
             params["accept-language"] = lang
         async with self._tool_client() as client:
@@ -4254,6 +4512,9 @@ class Scraper:
             r.raise_for_status()
             data = r.json()
         result = None
+        if municipio and isinstance(data, list):
+            data = [d for d in data if d.get("category") == "boundary" and _polygons(d.get("geojson"))
+                    and d.get("addresstype") in ("county", "municipality", "borough", "city_district", "city")]
         if isinstance(data, list) and data:
             d = data[0]
             result = {"lat": float(d["lat"]), "lon": float(d["lon"]), "name": d.get("display_name")}
@@ -4263,8 +4524,11 @@ class Scraper:
                     result["bbox"] = [s, w, n, e]
             except (TypeError, ValueError):
                 pass
-            if state and _polygons(d.get("geojson")):
+            if (state or municipio) and _polygons(d.get("geojson")):
                 result["polygon"] = d["geojson"]
+            if municipio:
+                result["short_name"] = re.sub(r"^(?:municipio|alcald[ií]a|delegaci[oó]n) de\s+", "",
+                                              d.get("name") or place.split(",")[0], flags=re.I)
         if use_cache:
             self.cache.set(key, {"result": result})
         return result
@@ -4865,7 +5129,7 @@ class Scraper:
             res["warning"] = f"No se pudo revisar el dominio de {unknown} correo(s) (el DNS no respondió); se dejaron."
         return res
 
-    async def _find_emails(self, places: list[dict], use_cache: bool) -> None:
+    async def _find_emails(self, places: list[dict], use_cache: bool, topic_name: str | None = None) -> None:
         sem = asyncio.Semaphore(3)
 
         async def one(p: dict) -> None:
@@ -4873,39 +5137,58 @@ class Scraper:
                 return
             async with sem:
                 try:
-                    found, social, checked, err = await self._site_emails(p["website"], use_cache)
+                    site = await self._site_emails(p["website"], use_cache)
                 except Exception as e:  # noqa: BLE001 - un sitio roto no tumba la lista
-                    found, social, checked, err = [], {}, 0, f"{type(e).__name__}: {e}"
+                    site = {"emails": [], "social": {}, "checked": 0, "error": f"{type(e).__name__}: {e}",
+                            "status": "no responde"}
+            found, err = site["emails"], site.get("error")
             p["emails"] = list(dict.fromkeys([*(p.get("emails") or []), *found]))
-            set_social(p, social)
-            p["email_pages_checked"] = checked
-            if err and not found and not p["emails"]:
+            if not p["emails"]:
+                del p["emails"]
+            set_social(p, site.get("social") or {})
+            p["email_pages_checked"] = site["checked"]
+            if site.get("status"):
+                p["website_status"] = site["status"]
+            spec = find_specialties(site.get("text") or "", topic_name)
+            if spec:
+                p["specialty"] = list(dict.fromkeys([*(p.get("specialty") or []), *spec]))
+            if err and not found and not p.get("emails"):
                 p["email_error"] = err
 
         await asyncio.gather(*(one(p) for p in places))
 
-    async def _site_emails(self, url: str, use_cache: bool) -> tuple[list[str], dict, int, str | None]:
+    async def _site_emails(self, url: str, use_cache: bool) -> dict:
         """Correos, redes sociales y WhatsApp publicados en la web de un negocio: la página indicada y,
         si no hay correo, hasta 3 páginas de contacto del mismo sitio. Respeta robots.txt y el filtro
-        anti-SSRF; sin navegador."""
-        key = "contacts:" + dedupe_key(url)
+        anti-SSRF; sin navegador. Devuelve {emails, social, checked, error, status, text}: status dice
+        si la web funciona y text es un extracto del texto visible (para la especialidad)."""
+        key = "contacts2:" + dedupe_key(url)
         if use_cache and (hit := self.cache.get(key)) is not None:
-            return hit["emails"], hit.get("social") or {}, hit["checked"], hit.get("error")
-        queue, checked, err = [url], 0, None
+            return hit
+        queue, checked, err, status = [url], 0, None, None
         found: dict[str, None] = {}
         social: dict = {}
+        texts: list[str] = []
         i = 0
         while i < len(queue) and i < MAX_EMAIL_PAGES:
             u = queue[i]
             i += 1
-            if not (await self.robots(u)).can_fetch(u):
+            rules = await self.robots(u)
+            if not rules.can_fetch(u):
                 err = err or "robots.txt no permite leer esa página"
+                if i == 1:
+                    status = ("sin revisar (dirección interna)" if await self.blocked_reason(u) else
+                              "no responde" if rules.status == "unreachable" else "sin revisar (robots.txt)")
                 continue
             r = await self.fetch_http(u)
             checked += 1
+            if i == 1:
+                status = ("sin revisar (dirección interna)" if r.blocked_private else
+                          website_status(u, r.final_url, r.status, r.text if r.kind == "html" else None, r.error))
             if r.error or r.kind != "html" or not r.text:
                 err = err or (r.error or f"la página no es HTML ({r.kind})")
                 continue
+            texts.append(BeautifulSoup(r.text, "lxml").get_text(" ", strip=True)[:20_000])
             for e in extract_emails(r.text):
                 found[e] = None
             for k, v in extract_social(r.text, r.final_url or u).items():
@@ -4915,10 +5198,11 @@ class Scraper:
             if i == 1:
                 base = r.final_url or u
                 queue += [c for c in contact_links(r.text, base) if same_site(c, base)]
-        emails = list(found)[:MAX_EMAILS_PER_PLACE]
+        res = {"emails": list(found)[:MAX_EMAILS_PER_PLACE], "social": social, "checked": checked, "error": err,
+               "status": status, "text": " ".join(texts)[:40_000]}
         if use_cache:
-            self.cache.set(key, {"emails": emails, "social": social, "checked": checked, "error": err})
-        return emails, social, checked, err
+            self.cache.set(key, res)
+        return res
 
 
 # --------------------------------------------------------------------------- #

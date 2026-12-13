@@ -127,7 +127,7 @@ def _checked(fn):
 
 def _out_file(value: str) -> str:
     if Path(value).suffix.lower() not in PLACES_OUT_EXTS:
-        raise argparse.ArgumentTypeError("debe terminar en .csv, .jsonl, .xlsx (Excel) o .html (mapa)")
+        raise argparse.ArgumentTypeError("debe terminar en .csv, .jsonl, .xlsx (Excel), .html (mapa) o .vcf (contactos)")
     return value
 
 
@@ -240,9 +240,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Radio alrededor de --near: 800, 800m o 2km (5km por defecto; máximo 50km)")
     pl.add_argument("--area", default=None,
                     help="Toda una ciudad o colonia (\"Aguascalientes, México\"): busca en su rectángulo completo")
-    pl.add_argument("--estado", default=None,
+    pl.add_argument("--estado", action="append", default=None,
                     help="Un estado de México entero (\"Aguascalientes\", \"Nuevo León\", \"CDMX\"): el DENUE "
-                         "por actividad en todo el estado y Google Maps zona por zona dentro de su contorno")
+                         "por actividad en todo el estado y Google Maps zona por zona dentro de su contorno. "
+                         "Repetible: --estado Aguascalientes --estado Zacatecas")
+    pl.add_argument("--municipio", action="append", default=None,
+                    help="Con --estado: solo ese municipio o alcaldía (repetible): --municipio \"Jesús María\"")
     pl.add_argument("--bbox", type=_checked(parse_bbox), default=None,
                     help="Rectángulo minLat,minLon,maxLat,maxLon en lugar de --near/--radius")
     pl.add_argument("--tag", action="append", default=[], type=_checked(parse_osm_tag),
@@ -267,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Sin visitar webs: solo revisa en el DNS que los correos que ya trae la lista tengan un "
                          "dominio que recibe correo")
     pl.add_argument("--out", type=_out_file, action="append", default=None,
-                    help="Guarda los lugares en .csv, .jsonl, .xlsx (Excel) o .html (mapa); repetible")
+                    help="Guarda los lugares en .csv, .jsonl, .xlsx (Excel), .html (mapa) o .vcf (contactos); repetible")
     pl.add_argument("--compare", type=_prev_file, default=None,
                     help="Lista anterior (.csv o .jsonl de --out): marca los nuevos y añade los que ya no aparecen")
     pl.add_argument("--resume", action="store_true",
@@ -324,11 +327,13 @@ async def run(args) -> dict:
                 " ".join(args.query), near=args.near, limit=args.limit, provider=args.provider,
                 radius_m=args.radius, bbox=args.bbox, tags=args.tag, emails=args.emails,
                 use_cache=not args.no_cache, area=args.area, details=args.details, max_time=args.max_time,
-                estado=args.estado, keep_all=args.keep_all, synonyms=not args.no_synonyms,
+                estado=args.estado, municipio=args.municipio, keep_all=args.keep_all, synonyms=not args.no_synonyms,
                 resume=args.resume, compare=args.compare, verify_emails=args.verify_emails,
             )
             if res.get("success") and args.out:
-                where = res.get("estado") or res.get("area") or res.get("near") or ""
+                where = (", ".join(res["municipios"]) + f" ({res.get('estado')})" if res.get("municipios")
+                         else ", ".join(res.get("estados") or []) or res.get("estado") or res.get("area")
+                         or res.get("near") or "")
                 title = " ".join(args.query) + (f" — {where}" if where else "")
                 rows = res["places"] + res.get("gone", [])      # los que ya no aparecen, al final
                 saved, errors = [], []

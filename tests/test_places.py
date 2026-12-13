@@ -260,7 +260,8 @@ async def test_places_emails_never_visit_private_addresses(fake_dns):
     async with Scraper(cache_ttl=0) as s:
         res = await s.places("cafe", near="Aguascalientes", emails=True)
     lejano = next(p for p in res["places"] if p["name"] == "Café Lejano")
-    assert lejano["emails"] == [] and home.call_count == 0 and res["success"]
+    assert "emails" not in lejano and home.call_count == 0 and res["success"]
+    assert lejano["website_status"] == "sin revisar (dirección interna)"
 
 
 # ---------------------------------------------------------------- CLI
@@ -615,7 +616,7 @@ async def test_places_relevance_filter_keep_all_and_state_polygon(monkeypatch):
 def test_cli_places_state_flags():
     args = cli.build_parser().parse_args(
         ["places", "abogados", "--estado", "Aguascalientes", "--keep-all", "--no-synonyms"])
-    assert args.estado == "Aguascalientes" and args.keep_all and args.no_synonyms
+    assert args.estado == ["Aguascalientes"] and args.keep_all and args.no_synonyms
 
 
 async def test_places_gmaps_synonyms_relevance_and_keep_all(monkeypatch):
@@ -979,3 +980,128 @@ async def test_mail_domain_ok_with_dnspython():
     assert await real(R({("c.mx", "MX"): dns.resolver.NXDOMAIN}), "c.mx", dns) is False
     assert await real(R({("d.mx", "MX"): dns.resolver.NoAnswer, ("d.mx", "A"): ["1.2.3.4"]}), "d.mx", dns) is True
     assert await real(R({("e.mx", "MX"): dns.exception.Timeout}), "e.mx", dns) is None
+
+
+# ---------------------------------------------------------------- web, especialidad, municipios, vCard
+
+def test_website_status_and_specialties():
+    ws = scraper.website_status
+    assert ws("https://a.mx/", "https://www.a.mx/inicio", 200, "<p>Hola</p>", None) == "ok"
+    assert ws("https://a.mx/", "https://a.com.mx/", 200, "x", None) == "ok"          # mismo nombre
+    assert ws("https://a.mx/", "https://otro.com/x", 200, "x", None) == "redirige a otro sitio: otro.com"
+    assert ws("https://a.mx/", None, 200, "<h1>This domain is for sale!</h1>", None) == "a la venta"
+    assert ws("https://a.mx/", None, 404, "", "HTTP 404") == "error 404"
+    assert ws("https://a.mx/", None, None, None, "ConnectError") == "no responde"
+    assert scraper._site_domain("www.despacho.com.mx") == "despacho.com.mx"
+    fs = scraper.find_specialties
+    assert fs("Bufete Penalista y Familiar · divorcios, amparos", "abogados") == ["penal", "familiar", "amparo"]
+    assert fs("ORTODONCIA E IMPLANTES DENTALES", "dentistas") == ["ortodoncia", "implantes"]
+    assert fs("Notaría 4", "abogados") == [] and fs("penal", "cafeterías") == [] and fs("", "abogados") == []
+    assert fs("Despacho de procriminales", "abogados") == []        # la raíz tiene que empezar la palabra
+    assert fs("Ex agente de la Fiscalía · Corporativo Jurídico", "abogados") == []
+    assert fs("Asesoría fiscal y derecho corporativo", "abogados") == ["fiscal", "corporativo"]
+
+
+def test_write_vcf(tmp_path):
+    places = [{"name": "Pérez, Abogados; S.C.", "phone_e164": "+524491234567", "whatsapp": "+524497654321",
+               "emails": ["a@b.mx"], "website": "https://perez.mx/", "address": "Madero 5, Col. Centro",
+               "cp": "20000", "municipio": "Aguascalientes", "lat": 21.8, "lon": -102.3,
+               "specialty": ["penal"], "category": "Abogado " * 15, "sources": ["gmaps"]},
+              {"name": "Cerrado", "change": "ya no aparece"}]
+    out = scraper.write_places_file(places, str(tmp_path / "c.vcf"))
+    raw = open(out, "rb").read().decode("utf-8")
+    assert raw.count("BEGIN:VCARD") == 1 and "Cerrado" not in raw and "\r\n" in raw
+    assert "FN:Pérez\\, Abogados\\; S.C." in raw and "TEL;TYPE=WORK,VOICE:+524491234567" in raw
+    assert "TEL;TYPE=CELL:+524497654321" in raw and "EMAIL;TYPE=INTERNET,WORK:a@b.mx" in raw
+    assert "ADR;TYPE=WORK:;;Madero 5\\, Col. Centro;Aguascalientes;;20000;" in raw and "GEO:21.8;-102.3" in raw
+    assert all(len(line.encode()) <= 75 for line in raw.split("\r\n"))      # líneas plegadas
+    assert "\r\n " in raw
+
+
+@respx.mock
+async def test_find_emails_web_status_and_specialty():
+    for host in ("ryr.mx", "venta.mx", "viejo.mx"):
+        respx.get(f"https://{host}/robots.txt").respond(404)
+    respx.get("https://ryr.mx/").respond(200, headers=HTML, text=(
+        "<html><body><h1>Ramírez</h1><p>Especialistas en divorcio y juicios de amparo.</p>"
+        '<a href="mailto:hola@ryr.mx">x</a></body></html>'))
+    respx.get("https://venta.mx/").respond(200, headers=HTML, text="<html><body>This domain is for sale</body></html>")
+    respx.get("https://viejo.mx/").respond(301, headers={"Location": "https://otro.com/"})
+    respx.get("https://otro.com/robots.txt").respond(404)
+    respx.get("https://otro.com/").respond(200, headers=HTML, text="<html><body>Otra cosa</body></html>")
+    respx.get("https://caido.mx/robots.txt").mock(side_effect=httpx.ConnectError("no"))
+    places = [{"name": "Ramírez", "website": "https://ryr.mx/"}, {"name": "V", "website": "https://venta.mx/"},
+              {"name": "W", "website": "https://viejo.mx/"}, {"name": "C", "website": "https://caido.mx/"}]
+    async with Scraper(cache_ttl=0) as s:
+        await s._find_emails(places, False, "abogados")
+    r, v, w, c = places
+    assert r["website_status"] == "ok" and r["emails"] == ["hola@ryr.mx"] and r["specialty"] == ["familiar", "amparo"]
+    assert v["website_status"] == "a la venta" and "emails" not in v
+    assert w["website_status"] == "redirige a otro sitio: otro.com"
+    assert c["website_status"] == "no responde"
+
+
+MUN_SQUARE = {"type": "Polygon", "coordinates": [[[-102.5, 21.8], [-102.3, 21.8], [-102.3, 22.0], [-102.5, 22.0],
+                                                  [-102.5, 21.8]]]}
+
+
+def _nominatim(request):
+    q = parse_qs(request.url.query.decode())
+    if q.get("featureType") == ["state"]:
+        return httpx.Response(200, json=STATE_GEO)
+    if q["q"][0].startswith("Municipio de Jesús María"):
+        return httpx.Response(200, json=[
+            {"lat": "21.96", "lon": "-102.34", "display_name": "Jesús María, Aguascalientes, México",
+             "name": "Jesús María", "category": "place", "addresstype": "town", "boundingbox": ["21", "22", "-103", "-102"]},
+            {"lat": "21.9", "lon": "-102.4", "display_name": "Jesús María, Aguascalientes, México", "name": "Jesús María",
+             "category": "boundary", "addresstype": "county", "boundingbox": ["21.8", "22.0", "-102.5", "-102.3"],
+             "geojson": MUN_SQUARE}])
+    return httpx.Response(200, json=[])
+
+
+@respx.mock
+async def test_places_municipio_filters_state(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    respx.get(scraper.NOMINATIM_ENDPOINT).mock(side_effect=_nominatim)
+    rows = [{**DENUE_ROWS[0], "Id": "1", "Nombre": "DENTRO", "CLASE_ACTIVIDAD_ID": "541110",
+             "Latitud": "21.9", "Longitud": "-102.4", "Ubicacion": "JESUS MARIA, Jesús María, AGUASCALIENTES"},
+            {**DENUE_ROWS[0], "Id": "2", "Nombre": "FUERA PERO DEL MUNICIPIO", "CLASE_ACTIVIDAD_ID": "541110",
+             "Latitud": "21.7", "Longitud": "-102.6", "Ubicacion": "X, Jesús María, AGUASCALIENTES"},
+            {**DENUE_ROWS[0], "Id": "3", "Nombre": "OTRO MUNICIPIO", "CLASE_ACTIVIDAD_ID": "541110",
+             "Latitud": "21.7", "Longitud": "-102.6", "Ubicacion": "CALVILLO, Calvillo, AGUASCALIENTES"}]
+    respx.get(url__startswith=scraper.DENUE_BASE + "/BuscarAreaAct/").respond(200, json=rows)
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("abogados", estado="Aguascalientes", municipio=["Jesús María"], provider="denue")
+        nostate = await s.places("abogados", municipio="Jesús María", provider="denue")
+        nomun = await s.places("abogados", estado="Aguascalientes", municipio="Narnia", provider="denue")
+    assert res["success"] and res["municipios"] == ["Jesús María"] and res["estado"] == "Aguascalientes"
+    assert sorted(p["name"] for p in res["places"]) == ["DENTRO", "FUERA PERO DEL MUNICIPIO"]
+    assert "necesita --estado" in nostate["error"] and "No encontré el municipio «Narnia»" in nomun["error"]
+
+
+@respx.mock
+async def test_places_several_states(monkeypatch):
+    monkeypatch.setenv("INEGI_DENUE_TOKEN", "t")
+    respx.get(scraper.NOMINATIM_ENDPOINT).respond(200, json=STATE_GEO)
+    area = respx.get(url__startswith=scraper.DENUE_BASE + "/BuscarAreaAct/").mock(side_effect=[
+        httpx.Response(200, json=[{**DENUE_ROWS[0], "Id": "1", "CLASE_ACTIVIDAD_ID": "541110"}]),
+        httpx.Response(200, json=[{**DENUE_ROWS[0], "Id": "2", "Nombre": "ZACATECANO", "CLASE_ACTIVIDAD_ID": "541110"},
+                                  {**DENUE_ROWS[0], "Id": "3", "Nombre": "OTRO", "CLASE_ACTIVIDAD_ID": "541110"}]),
+        httpx.Response(200, json=[])])
+    async with Scraper(cache_ttl=0) as s:
+        res = await s.places("abogados", estado=["Aguascalientes", "Zacatecas"], provider="denue")
+        bad = await s.places("abogados", estado=["Aguascalientes", "Zacatecas"], municipio="Calvillo", provider="denue")
+        unknown = await s.places("abogados", estado=["Aguascalientes", "Texas"], provider="denue")
+    assert res["success"] and res["estados"] == ["Aguascalientes", "Zacatecas"]
+    assert res["by_state"] == {"Aguascalientes": 1, "Zacatecas": 2} and res["results_total"] == 3
+    assert [p["position"] for p in res["places"]] == [1, 2, 3] and all("contact_score" in p for p in res["places"])
+    assert [str(c.request.url).split("/BuscarAreaAct/")[1][:2] for c in area.calls] == ["01", "32", "01"]
+    assert "un solo --estado" in bad["error"] and unknown["error"].startswith("Texas: No reconozco")
+
+
+def test_cli_places_municipio_states_and_vcf():
+    a = cli.build_parser().parse_args(["places", "abogados", "--estado", "Ags", "--estado", "Zacatecas",
+                                       "--municipio", "Calvillo", "--municipio", "Jesús María", "--out", "c.vcf",
+                                       "--verify-emails"])
+    assert a.estado == ["Ags", "Zacatecas"] and a.municipio == ["Calvillo", "Jesús María"]
+    assert a.out == ["c.vcf"] and a.verify_emails

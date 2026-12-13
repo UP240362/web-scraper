@@ -218,6 +218,8 @@ Para cubrir una ciudad entera usa `--area`; para un estado de México completo, 
 ```bash
 python cli.py places abogados --area "Aguascalientes, México" --limit 5000 --out abogados.csv
 python cli.py places abogados --estado Aguascalientes --limit 10000 --out abogados_estado.csv
+python cli.py places abogados --estado Aguascalientes --municipio "Jesús María" --municipio Calvillo --out abogados_jm.csv
+python cli.py places notarías --estado Aguascalientes --estado Zacatecas --provider denue --out notarias.csv
 ```
 
 Con `--estado`, el DENUE se consulta por actividad en todo el estado (sin dividirlo en zonas) y
@@ -246,11 +248,13 @@ reciba correo (sin enviar nada): los que no, como `hotmail.fom`, pasan a `emails
 
 En México cada lugar trae además `phone_e164` (+52…), `colonia`, `cp` y `municipio`. Todos traen
 `contact_score` (0 a 5 vías de contacto) y, si tienen correo, `email_type` (genérico, personal o
-empresa).
+empresa). Abogados, dentistas, médicos, contadores y psicólogos traen `specialty` (penal, familiar,
+ortodoncia…). Con `--emails`, `website_status` dice si la web funciona, está caída, en venta o
+redirige a otro sitio.
 
 ```bash
-# Excel y mapa a la vez; la próxima vez, comparar con la lista de hoy
-python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --out abogados.csv --out abogados.xlsx --out mapa.html
+# Excel, mapa y contactos (.vcf) a la vez; la próxima vez, comparar con la lista de hoy
+python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --out abogados.csv --out abogados.xlsx --out mapa.html --out abogados.vcf
 python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --compare abogados.csv --out abogados_nuevos.xlsx
 # si Google Maps se cortó (tiempo o bloqueo): seguir donde se quedó
 python cli.py places abogados --estado Aguascalientes --provider todas --limit 10000 --resume --out abogados.csv
