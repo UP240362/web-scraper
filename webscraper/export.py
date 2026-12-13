@@ -204,14 +204,14 @@ const map = OK ? L.map('map', {preferCanvas: true}) : null;
 if (!OK) document.getElementById('map').textContent =
   'No se pudo cargar el mapa: necesita conexión a internet (Leaflet y los mosaicos de OpenStreetMap).';
 // tile.openstreetmap.org exige un Referer válido y bloquea (403) las páginas abiertas como archivo
-// (file://), así que en ese caso se usan los mosaicos de CARTO, hechos con los mismos datos de OSM.
+// (file://), así que en ese caso se usan los mosaicos de calles de Esri (públicos, sin clave).
 const OSM_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 if (OK) {
   if (/^https?:$/.test(location.protocol))
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: OSM_ATTR}).addTo(map);
   else
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {maxZoom: 20,
-      subdomains: 'abcd', attribution: OSM_ATTR + ' &copy; <a href="https://carto.com/attributions">CARTO</a>'}).addTo(map);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+      {maxZoom: 19, attribution: 'Mosaicos &copy; <a href="https://www.esri.com/">Esri</a> y sus fuentes'}).addTo(map);
 }
 function line(parent, text, href) {
   if (!text) return;
