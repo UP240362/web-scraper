@@ -261,7 +261,8 @@ python cli.py places abogados --estado Aguascalientes --provider todas --limit 1
 ```
 
 El mapa HTML usa [Leaflet](https://leafletjs.com/) desde unpkg (con verificación de integridad) y
-los mosaicos de OpenStreetMap: necesita internet para verse. El Excel se genera sin dependencias
+los mosaicos de OpenStreetMap (si lo abres como archivo con doble clic, los de
+[CARTO](https://carto.com/attributions), porque OpenStreetMap bloquea esas páginas): necesita internet para verse. El Excel se genera sin dependencias
 extra.
 
 **Google Maps y todas las fuentes**: `--provider gmaps` lee la web pública de Google Maps con el

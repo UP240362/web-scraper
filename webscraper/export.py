@@ -203,8 +203,16 @@ const OK = typeof L !== 'undefined';
 const map = OK ? L.map('map', {preferCanvas: true}) : null;
 if (!OK) document.getElementById('map').textContent =
   'No se pudo cargar el mapa: necesita conexión a internet (Leaflet y los mosaicos de OpenStreetMap).';
-if (OK) L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19,
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(map);
+// tile.openstreetmap.org exige un Referer válido y bloquea (403) las páginas abiertas como archivo
+// (file://), así que en ese caso se usan los mosaicos de CARTO, hechos con los mismos datos de OSM.
+const OSM_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+if (OK) {
+  if (/^https?:$/.test(location.protocol))
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: OSM_ATTR}).addTo(map);
+  else
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {maxZoom: 20,
+      subdomains: 'abcd', attribution: OSM_ATTR + ' &copy; <a href="https://carto.com/attributions">CARTO</a>'}).addTo(map);
+}
 function line(parent, text, href) {
   if (!text) return;
   const d = document.createElement('div');
